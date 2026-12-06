@@ -8,7 +8,7 @@ CHANGELOG
   [Enhancements] MenuMouse=1 (0 = off), MouseSpeed=1.0.
 - NEW: keyboard walk key. Hold Left Alt + W A S D / arrows to walk instead of run (like a half-pushed stick; a
   viewer idea). Extended menu -> Controls: "Keyboard walk key" + "Walk speed". [Settings] WalkKeyOn=1, WalkKey=164
-  (Left Alt; 165 Right Alt, 20 Caps Lock, 162 Left Ctrl), WalkTilt=0.45.
+  (Left Alt; 165 Right Alt, 20 Caps Lock, 162 Left Ctrl), WalkTilt=0.35.
 - FIX (Install.exe): the meat-hook quick kill (Meat Packing Plant) and the tiki kill blood (Zoo) were not
   installed - Install.exe 0.3.5 / 0.3.6 was missing a library and skipped that part ("hooks: could not be built").
   Running Install.exe 0.3.7 -> 1 (Install / update) adds them. (Install.bat / install.sh with your own Python were fine.)

@@ -404,12 +404,12 @@ extern int g_devLogBones;
 // Viewer idea (Dec 5, "walk by holding ALT like in GTA"): keys are all-or-nothing, so keyboard players could only run.
 // While the walk key is held (default Left Alt, [Controls] WalkKey = virtual-key code, 0 = off) the movement keys
 // (W A S D and the arrows) stop reaching the game and the plugin moves the Punisher with a half-tilted left stick
-// instead (Hook_ReadStick, stick 0, [Controls] WalkTilt = 0.45; a 0.4 tilt walks - FakeStickTest Nov 2026). The game
+// instead (Hook_ReadStick, stick 0, [Settings] WalkTilt = 0.35 (user test Dec 6: 0.45 = light jog, 0.35 = slow walk)). The game
 // then plays its own walk (console movement code). Releasing the walk key gives the held keys back (running again).
 // Alt itself is kept from the game and from Windows (no window-menu focus on release).
 static int   g_walkEnabled = 1;               // menu toggle ([Settings] WalkKeyOn)
 static int   g_walkKeyVk = VK_LMENU;
-static float g_walkTilt = 0.45f;
+static float g_walkTilt = 0.35f;
 static bool  g_walkActive = false;            // walk key held in a running level (keys are being swallowed)
 static bool  g_walkOn = false;                // a direction is held: Hook_ReadStick feeds g_walkX / g_walkY
 static float g_walkX = 0, g_walkY = 0;
@@ -7722,7 +7722,7 @@ static void InstallBeta(const char* ini)
         g_walkTest        = (int)GetPrivateProfileIntA("Developer", "WalkKeyTest", 0, ini);     // v1.150
         g_walkEnabled     = (int)GetPrivateProfileIntA("Settings", "WalkKeyOn", 1, ini) ? 1 : 0;
         g_walkKeyVk       = (int)GetPrivateProfileIntA("Settings", "WalkKey", VK_LMENU, ini);
-        { char b[32]; GetPrivateProfileStringA("Settings", "WalkTilt", "0.45", b, 32, ini); float f = (float)atof(b); if (f >= 0.2f && f <= 0.9f) g_walkTilt = f; }
+        { char b[32]; GetPrivateProfileStringA("Settings", "WalkTilt", "0.35", b, 32, ini); float f = (float)atof(b); if (f >= 0.2f && f <= 0.9f) g_walkTilt = f; }
         g_fakeStickTest   = (int)GetPrivateProfileIntA("Developer", "FakeStickTest", 0, ini);   // 1 = start after 8 s, N > 1 = after N s
         g_bwFilter        = (int)GetPrivateProfileIntA("Display", "BlackWhite", 0, ini); if (g_bwFilter < 0 || g_bwFilter > 2) g_bwFilter = 0;
         g_bwSlaughter     = (int)GetPrivateProfileIntA("Display", "BlackWhiteSlaughter", 1, ini); if (g_bwSlaughter < 0 || g_bwSlaughter > 2) g_bwSlaughter = 1;
@@ -8246,7 +8246,7 @@ static const EnhItem kEnh[] = {
     { 0, "Aim zoom: press to toggle", EK_TOGGLE, &g_devZoomToggle, 0, 1, 1, 0, "Developer", "ZoomToggle", "On = zoom button toggles instead of holding (console toggle_zoom_mode)" },
     { 0, "Console aim assist",    EK_TOGGLE, &g_aimAssist, 0, 1, 1, 0, "Settings", "AimAssist", "Like the Xbox / PS2: aim slows on an enemy, follows him a little, faster turning at full tilt. Works right away" },
     { 0, "Keyboard walk key",     EK_TOGGLE, &g_walkEnabled, 0, 1, 1, 0, "Settings", "WalkKeyOn", "Hold Left Alt (ini WalkKey) + W A S D / arrows to walk instead of run, like the half-pushed stick" },
-    { 0, "Walk speed",            EK_FLOAT, &g_walkTilt, 0.25f, 0.85f, 0.05f, 2, "Settings", "WalkTilt", "How far the walk key tilts the stick (about 0.4 - 0.5 walks; higher = faster)" },
+    { 0, "Walk speed",            EK_FLOAT, &g_walkTilt, 0.25f, 0.85f, 0.05f, 2, "Settings", "WalkTilt", "How far the walk key tilts the stick (0.35 = slow walk, 0.45 = light jog; higher = faster)" },
     { 0, "Interrogation", EK_HEADER, nullptr, 0, 0, 0, 0, nullptr, nullptr, nullptr },
     { 0, "Console stick (like PS2)", EK_TOGGLE, &g_cfg.consoleStick, 0, 1, 1, 0, "Settings", "InterrogationConsoleStick", "Stick position = force, like the Xbox / PS2. Off = old mouse-style force" },
     { 0, "Left stick too",        EK_TOGGLE, &g_cfg.interrogationLeftStick, 0, 1, 1, 0, "Settings", "InterrogationLeftStick", "Like the Xbox: either stick works, the one moved last wins" },
