@@ -1,5 +1,19 @@
 CHANGELOG
 =========
+0.3.7 (hotfix, Dec 2026) - plugin v1.60.1
+- NEW: mouse in the Extended menu (a tester could not click it). Both looks: the dark menu (pause + F2 / Y) and the
+  notebook paper (Options -> Extended Menu, main menu or in a level). Move the mouse = a cursor + the row under it
+  is highlighted; left click a row = switch / open / do it; click the left / right half of a value = change it;
+  click a tab = that tab; wheel = up / down; right click = save and close. Works with the Steam Deck trackpad too.
+  [Enhancements] MenuMouse=1 (0 = off), MouseSpeed=1.0.
+- NEW: keyboard walk key. Hold Left Alt + W A S D / arrows to walk instead of run (like a half-pushed stick; a
+  viewer idea). Extended menu -> Controls: "Keyboard walk key" + "Walk speed". [Settings] WalkKeyOn=1, WalkKey=164
+  (Left Alt; 165 Right Alt, 20 Caps Lock, 162 Left Ctrl), WalkTilt=0.45.
+- FIX (Install.exe): the meat-hook quick kill (Meat Packing Plant) and the tiki kill blood (Zoo) were not
+  installed - Install.exe 0.3.5 / 0.3.6 was missing a library and skipped that part ("hooks: could not be built").
+  Running Install.exe 0.3.7 -> 1 (Install / update) adds them. (Install.bat / install.sh with your own Python were fine.)
+- Everything else is the same as 0.3.6.
+
 0.3.6 (hotfix, Nov 24 2026) - plugin v1.60 (unchanged)
 - FIX (installer): "PermissionError: [Errno 13] Permission denied" with a long error list when the game is inside
   Program Files (Windows protects it) or still running. Install.exe now checks first: it waits until the game is

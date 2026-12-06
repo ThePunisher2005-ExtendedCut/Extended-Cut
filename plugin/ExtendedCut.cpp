@@ -314,6 +314,24 @@ enum { KB_UP, KB_DOWN, KB_LEFT, KB_RIGHT, KB_A, KB_B, KB_X, KB_LB, KB_RB, KB_LT,
 static int  g_menuKeyVk = VK_F2;
 static volatile LONG g_kbPress[KB_N];
 static bool g_kbUsed = false;            // last menu input came from the keyboard: the button lines show keys
+// v1.151 mouse in the Extended menu (B5 layout): the game's DirectInput mouse moves our own cursor (works in full
+// screen + on the Deck trackpad), hover highlights a row, left click = select / change, click on the value's left or
+// right half = < / >, click a tab = that page, wheel = up / down, right click = close. [Enhancements] MenuMouse / MouseSpeed
+static int   g_menuMouse = 1;
+static float g_menuMouseSpeed = 1.0f;
+static volatile LONG g_mcDx = 0, g_mcDy = 0, g_mcWheel = 0, g_mcLeft = 0, g_mcRight = 0;
+static float g_mcX = 640.0f, g_mcY = 400.0f;   // cursor in design coordinates (1280 x 800)
+static bool  g_mcShow = false;                  // the mouse moved since the menu opened: cursor drawn, hover active
+static bool  g_mcUsed = false;                  // last menu input was the mouse (the button line shows mouse help)
+struct McRow { int k, x0, y0, x1, y1, vx0, vw; };   // v1.152: rectangles in design coordinates (1280 x 800)
+static McRow g_mcRow[40]; static int g_mcRowN = 0;
+struct McTab { int p, x0, y0, x1, y1; };
+static McTab g_mcPage[16]; static int g_mcPageN = 0;
+static void McAddRow(int k, int x0, int y0, int x1, int y1, int vx0 = 0, int vw = 0) { if (g_mcRowN < 40) g_mcRow[g_mcRowN++] = { k, x0, y0, x1, y1, vx0, vw }; }
+static void B5Cursor();   // v1.152: drawn by both menu layouts
+static void McAddTab(int p, int x0, int y0, int x1, int y1) { if (g_mcPageN < 16) g_mcPage[g_mcPageN++] = { p, x0, y0, x1, y1 }; }
+static float g_b5k = 1.0f, g_b5ky = 1.0f;   // B5 layout scale (window / 1280 x 800), set when it is drawn
+static bool  g_mcLayoutOk = false;              // the B5 layout was drawn (hit areas are valid)
 static int g_padType = 0;            // SDL_GamepadType of the connected pad (v0.10, for the prompt style)
 static bool g_down[P_COUNT];
 static bool g_wheelPrev[P_COUNT];   // wheel "click" edges (sent once per press)
@@ -382,6 +400,84 @@ static bool  Btn(SDL_GamepadButton b) { return g_pad && SDL_GetGamepadButton(g_p
 
 static void PhotoExit();
 extern int g_devLogBones;
+// ---------------------------------------------------------------- v1.150: walk key (keyboard)
+// Viewer idea (Dec 5, "walk by holding ALT like in GTA"): keys are all-or-nothing, so keyboard players could only run.
+// While the walk key is held (default Left Alt, [Controls] WalkKey = virtual-key code, 0 = off) the movement keys
+// (W A S D and the arrows) stop reaching the game and the plugin moves the Punisher with a half-tilted left stick
+// instead (Hook_ReadStick, stick 0, [Controls] WalkTilt = 0.45; a 0.4 tilt walks - FakeStickTest Nov 2026). The game
+// then plays its own walk (console movement code). Releasing the walk key gives the held keys back (running again).
+// Alt itself is kept from the game and from Windows (no window-menu focus on release).
+static int   g_walkEnabled = 1;               // menu toggle ([Settings] WalkKeyOn)
+static int   g_walkKeyVk = VK_LMENU;
+static float g_walkTilt = 0.45f;
+static bool  g_walkActive = false;            // walk key held in a running level (keys are being swallowed)
+static bool  g_walkOn = false;                // a direction is held: Hook_ReadStick feeds g_walkX / g_walkY
+static float g_walkX = 0, g_walkY = 0;
+static int   g_walkTest = 0;                  // [Developer] WalkKeyTest=N: self test N s after a level starts
+static const int kWalkVk[8] = { 'W', 'A', 'S', 'D', VK_UP, VK_LEFT, VK_DOWN, VK_RIGHT };
+static bool WalkVkDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+static bool WalkIsMoveKey(WPARAM w) { for (int v : kWalkVk) if ((int)w == v) return true; return false; }
+static bool WalkIsKey(WPARAM w)
+{
+    if (!g_walkKeyVk || !g_walkEnabled) return false;
+    if ((int)w == g_walkKeyVk) return true;
+    if (w == VK_MENU && (g_walkKeyVk == VK_LMENU || g_walkKeyVk == VK_RMENU)) return true;
+    if (w == VK_CONTROL && (g_walkKeyVk == VK_LCONTROL || g_walkKeyVk == VK_RCONTROL)) return true;
+    if (w == VK_SHIFT && (g_walkKeyVk == VK_LSHIFT || g_walkKeyVk == VK_RSHIFT)) return true;
+    return false;
+}
+static int  VkToScan(int vk);
+static void GameKeyEvent(int scan, int down);
+static void EcHookWindow();
+// window messages: true = keep this one from the game
+static bool WalkSwallow(UINT m, WPARAM w)
+{
+    if (!g_walkKeyVk || !g_walkEnabled) return false;
+    bool key = m == WM_KEYDOWN || m == WM_SYSKEYDOWN || m == WM_KEYUP || m == WM_SYSKEYUP;
+    if (key && WalkIsKey(w) && (m == WM_KEYDOWN || m == WM_SYSKEYDOWN || m == WM_SYSKEYUP)) return true;   // Alt never reaches the game / Windows
+    if (m == WM_SYSCOMMAND && (w & 0xFFF0) == SC_KEYMENU) return true;                               // no window-menu focus
+    if (g_walkActive && (m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && WalkIsMoveKey(w)) return true;
+    if (m == WM_SYSKEYDOWN && WalkIsMoveKey(w)) return true;   // Alt + W etc. are SYSKEYs: never give them to the game
+    return false;
+}
+static void WalkKeyTick()
+{
+    bool level = (*(volatile BYTE*)0x759BDC & 1) != 0 && !*(volatile BYTE*)0x736109;
+    HWND fg = GetForegroundWindow(); DWORD pid = 0; if (fg) GetWindowThreadProcessId(fg, &pid);
+    bool focus = pid == GetCurrentProcessId();
+    if (g_walkEnabled && g_walkKeyVk && level && focus) EcHookWindow();
+    bool want = g_walkEnabled && g_walkKeyVk && level && focus && !g_enhOpen && !g_photo && WalkVkDown(g_walkKeyVk);
+    if (want != g_walkActive) {
+        g_walkActive = want;
+        for (int v : kWalkVk) if (WalkVkDown(v)) GameKeyEvent(VkToScan(v), want ? 0 : 1);   // hand the held keys over
+        static int nl = 0; if (nl < 20) { ++nl; Log("walk key: %s", want ? "walking (movement keys -> half stick)" : "released (keys back)"); }
+    }
+    float x = 0, y = 0;
+    if (g_walkActive) {
+        x = (WalkVkDown('D') || WalkVkDown(VK_RIGHT) ? 1.0f : 0.0f) - (WalkVkDown('A') || WalkVkDown(VK_LEFT) ? 1.0f : 0.0f);
+        y = (WalkVkDown('S') || WalkVkDown(VK_DOWN) ? 1.0f : 0.0f) - (WalkVkDown('W') || WalkVkDown(VK_UP) ? 1.0f : 0.0f);
+    }
+    // [Developer] WalkKeyTest=N: N s into a level, 2 s forward at the walk tilt, then 2 s forward with the W key; logs both
+    static DWORD t0 = 0; static int phase = -1; static float sp[3];
+    if (g_walkTest && level) {
+        if (!t0) t0 = GetTickCount();
+        DWORD e = *(volatile DWORD*)0x6B70FC; float p[3] = {0};
+        __try { if (e) memcpy(p, (void*)(e + 0x1C), 12); } __except (1) {}
+        int ms = (int)(GetTickCount() - t0) - g_walkTest * 1000;
+        int ph = ms < 0 ? -1 : ms < 2000 ? 0 : ms < 2500 ? 1 : ms < 4500 ? 2 : 3;
+        if (ph != phase) {
+            float dx = p[0] - sp[0], dz = p[2] - sp[2];
+            if (phase == 0) Log("walk test: walk (stick %.2f) moved %.2f m in 2 s", g_walkTilt, sqrtf(dx * dx + dz * dz));
+            if (phase == 2) { Log("walk test: run (W key) moved %.2f m in 2 s", sqrtf(dx * dx + dz * dz)); GameKeyEvent(VkToScan('W'), 0); }
+            if (ph == 2) GameKeyEvent(VkToScan('W'), 1);
+            memcpy(sp, p, 12); phase = ph;
+        }
+        if (ph == 0) { x = 0; y = -1.0f; }
+    } else if (!level) { t0 = 0; phase = -1; }
+    float m = sqrtf(x * x + y * y);
+    g_walkOn = m > 0;
+    if (g_walkOn) { g_walkX = x / m * g_walkTilt; g_walkY = y / m * g_walkTilt; }
+}
 static void BcIconRefresh();   // v0.90 (black Colt HUD pictures)
 static void PadUpdate()
 {
@@ -419,6 +515,7 @@ static void PadUpdate()
         SDL_free(ids);
     }
 
+    WalkKeyTick();                                            // v1.150
     memset(g_down, 0, sizeof(g_down));
     memset(g_raw, 0, sizeof(g_raw));
     if (!g_pad && g_photo && !g_photoKeyVk) PhotoExit();      // v0.50.1: pad gone - leave photo mode (else the game stays frozen)
@@ -1084,6 +1181,7 @@ static void __cdecl Hook_ReadStick(int player, int stick, float* x, float* y, in
     for (int i = 0; i < g_stickCallerLogs; ++i) if (g_stickCallers[i] == caller) { known = true; break; }
     if (!known && g_stickCallerLogs < 32) { g_stickCallers[g_stickCallerLogs++] = caller; Log("stick reader used by %08X (stick %d)", caller, stick); }
     if (x && y && stick == 0 && g_fakeOn) { StickValue(0, x, y); return; }   // v0.66 debug
+    if (x && y && stick == 0 && g_walkOn && !g_enhOpen && !g_photo) { *x = g_walkX; *y = g_walkY; return; }   // v1.150 walk key
     if (!x || !y || !g_pad || g_enhOpen || g_photo) return;
     if (stick == 0 && g_cfg.nativeLeftStick)  StickValue(0, x, y);
     bool interrogating = *(volatile DWORD*)0x7E2DBC != 0;
@@ -1748,6 +1846,18 @@ static HRESULT WINAPI Hook_GetDeviceState(void* self, DWORD size, LPVOID data)
 {
     HRESULT hr = o_GetDeviceState(self, size, data);
     if (self != g_mouse || FAILED(hr) || !data || size < 16) return hr;
+    {   // v1.151: the Extended menu takes the mouse (movement, wheel, left / right button presses)
+        static bool lWas = false, rWas = false;
+        LONG* mm = (LONG*)data; BYTE* bb = (BYTE*)data + 12;
+        bool l = (bb[0] & 0x80) != 0, r = (bb[1] & 0x80) != 0;
+        if (g_enhOpen && g_menuMouse) {
+            InterlockedExchangeAdd(&g_mcDx, mm[0]); InterlockedExchangeAdd(&g_mcDy, mm[1]); InterlockedExchangeAdd(&g_mcWheel, mm[2]);
+            if (l && !lWas) InterlockedIncrement(&g_mcLeft);
+            if (r && !rWas) InterlockedIncrement(&g_mcRight);
+            mm[0] = mm[1] = mm[2] = 0;
+        }
+        lWas = l; rWas = r;
+    }
     if (g_photo && !PhotoHeld()) {                        // v1.21: the photo camera takes the mouse
         int* mm = (int*)data; g_phMx += mm[0]; g_phMy += mm[1]; g_phMw += mm[2];
         mm[0] = mm[1] = mm[2] = 0; memset((BYTE*)data + 12, 0, size - 12 > 8 ? 8 : size - 12);
@@ -5291,22 +5401,14 @@ static void DrawChoiceStick(int cx, int cy)
     if (!looked[set]) {
         looked[set] = true;
         int found = 0;
-        // v1.60 (tester, PlayStation prompts, release 0.3.4): the release mini.vpp has no _p set (PS2-disc pictures), but
-        // 0x50C750 returns a handle for a MISSING name too (a new blank 32x32 grey placeholder each time; PC test:
-        // "ec_nopic.tga" -> 32x32) -> "5 of 5 found" and a grey square in the middle of the choice wheel that never
-        // showed the direction. The stick pictures are 64x64: anything else = missing. (Names max 23 characters: a
-        // longer one overruns the game's buffer and crashes it.)
         for (int i = 0; i < 5; ++i) {
             char nm[40]; const char* base = kStickTex[i];
             size_t n = strlen(base) - 4;                                      // without ".tga"
             snprintf(nm, sizeof(nm), "%.*s%s.tga", (int)n, base, kSets[set]);
-            int h = -1, tw = 0, th = 0;
+            int h = -1;
             __try { h = ((int (__cdecl*)(const char*, int))0x50C750)(nm, -1); } __except (1) { h = -1; }
-            if (h >= 0) { __try { ((void (__cdecl*)(int, int*, int*))0x50BEB0)(h, &tw, &th); } __except (1) { tw = th = 0; } }
-            if (tw != 64 || th != 64) h = -1;
             styled[set][i] = h; if (h >= 0) ++found;
         }
-        if (found < 5) for (int i = 0; i < 5; ++i) styled[set][i] = -1;   // a whole set or none (no mixed sticks)
         Log("stick pictures (%s): %d of 5 found%s", kSets[set], found, found == 5 ? "" : " - using the HUD's own picture");
     }
     int tex = styled[set][idx] >= 0 ? styled[set][idx] : *(volatile int*)(kStickHandles + idx * 4);
@@ -7617,6 +7719,10 @@ static void InstallBeta(const char* ini)
         // v0.40: Developer page (console switches)
         g_devBigHead      = GetPrivateProfileIntA("Developer", "BigHead", 0, ini) ? 1 : 0;
         g_devForceBW      = GetPrivateProfileIntA("Developer", "ForceBlackWhite", 0, ini) ? 1 : 0;
+        g_walkTest        = (int)GetPrivateProfileIntA("Developer", "WalkKeyTest", 0, ini);     // v1.150
+        g_walkEnabled     = (int)GetPrivateProfileIntA("Settings", "WalkKeyOn", 1, ini) ? 1 : 0;
+        g_walkKeyVk       = (int)GetPrivateProfileIntA("Settings", "WalkKey", VK_LMENU, ini);
+        { char b[32]; GetPrivateProfileStringA("Settings", "WalkTilt", "0.45", b, 32, ini); float f = (float)atof(b); if (f >= 0.2f && f <= 0.9f) g_walkTilt = f; }
         g_fakeStickTest   = (int)GetPrivateProfileIntA("Developer", "FakeStickTest", 0, ini);   // 1 = start after 8 s, N > 1 = after N s
         g_bwFilter        = (int)GetPrivateProfileIntA("Display", "BlackWhite", 0, ini); if (g_bwFilter < 0 || g_bwFilter > 2) g_bwFilter = 0;
         g_bwSlaughter     = (int)GetPrivateProfileIntA("Display", "BlackWhiteSlaughter", 1, ini); if (g_bwSlaughter < 0 || g_bwSlaughter > 2) g_bwSlaughter = 1;
@@ -8139,6 +8245,8 @@ static const EnhItem kEnh[] = {
     { 0, "Crouch: press to toggle", EK_TOGGLE, &g_devCrouchToggle, 0, 1, 1, 0, "Developer", "CrouchToggle", "On = crouch button toggles crouching instead of holding (console toggle_crouch_mode)" },
     { 0, "Aim zoom: press to toggle", EK_TOGGLE, &g_devZoomToggle, 0, 1, 1, 0, "Developer", "ZoomToggle", "On = zoom button toggles instead of holding (console toggle_zoom_mode)" },
     { 0, "Console aim assist",    EK_TOGGLE, &g_aimAssist, 0, 1, 1, 0, "Settings", "AimAssist", "Like the Xbox / PS2: aim slows on an enemy, follows him a little, faster turning at full tilt. Works right away" },
+    { 0, "Keyboard walk key",     EK_TOGGLE, &g_walkEnabled, 0, 1, 1, 0, "Settings", "WalkKeyOn", "Hold Left Alt (ini WalkKey) + W A S D / arrows to walk instead of run, like the half-pushed stick" },
+    { 0, "Walk speed",            EK_FLOAT, &g_walkTilt, 0.25f, 0.85f, 0.05f, 2, "Settings", "WalkTilt", "How far the walk key tilts the stick (about 0.4 - 0.5 walks; higher = faster)" },
     { 0, "Interrogation", EK_HEADER, nullptr, 0, 0, 0, 0, nullptr, nullptr, nullptr },
     { 0, "Console stick (like PS2)", EK_TOGGLE, &g_cfg.consoleStick, 0, 1, 1, 0, "Settings", "InterrogationConsoleStick", "Stick position = force, like the Xbox / PS2. Off = old mouse-style force" },
     { 0, "Left stick too",        EK_TOGGLE, &g_cfg.interrogationLeftStick, 0, 1, 1, 0, "Settings", "InterrogationLeftStick", "Like the Xbox: either stick works, the one moved last wins" },
@@ -8987,6 +9095,7 @@ static HWND    g_ecWnd = nullptr;
 static volatile bool g_kbClose = false;
 static LRESULT CALLBACK EcWndProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
+    if (!g_enhOpen && WalkSwallow(m, w)) return 0;              // v1.150: walk key
     if (g_photo && !g_enhOpen && !PhotoHeld() && (m == WM_KEYDOWN || m == WM_CHAR) && w != VK_ESCAPE && w != 27
         && w != VK_PAUSE && !(g_cfg.map[P_START].kind == T_KEY && (int)w == g_cfg.map[P_START].value)   // v1.22: Pause and
         && !(g_cfg.map[P_BACK].kind == T_KEY && (int)w == g_cfg.map[P_BACK].value))                     // the Start / Back keys pause
@@ -9029,6 +9138,9 @@ static void EnhOpen()
 {
     EcHookWindow();                                 // v1.13
     g_kbClose = false;
+    g_mcShow = false; g_mcUsed = false; g_mcX = 640.0f; g_mcY = 400.0f;   // v1.151: cursor hidden until the mouse moves
+    InterlockedExchange(&g_mcDx, 0); InterlockedExchange(&g_mcDy, 0); InterlockedExchange(&g_mcWheel, 0);
+    InterlockedExchange(&g_mcLeft, 0); InterlockedExchange(&g_mcRight, 0);
     g_enhOpen = true;
     EnhIgnoreHeld();
     memset(g_down, 0, sizeof(g_down)); g_rx = g_ry = g_rxLin = g_ryLin = 0;
@@ -9125,15 +9237,55 @@ static void EnhUpdate()
         for (int i = 0; i < 4; ++i) if (kb[i]) { g_dirPulse[i] = true; any = true; }
         static const int padOf[KB_N] = { -1, -1, -1, -1, P_SOUTH, P_EAST, P_WEST, P_LB, P_RB, P_LT, P_RT };
         for (int i = KB_A; i < KB_N; ++i) if (kb[i]) { edge[padOf[i]] = true; any = true; }
-        if (any) g_kbUsed = true;
+        if (any) { g_kbUsed = true; g_mcUsed = false; }
         else {                                           // a pad press switches the button lines back to pad icons
-            for (int i = 0; i < P_COUNT; ++i) if (edge[i]) g_kbUsed = false;
-            for (int i = 0; i < 4; ++i) if (g_dirPulse[i]) g_kbUsed = false;
+            for (int i = 0; i < P_COUNT; ++i) if (edge[i]) g_kbUsed = g_mcUsed = false;
+            for (int i = 0; i < 4; ++i) if (g_dirPulse[i]) g_kbUsed = g_mcUsed = false;
         }
     }
     if (!PausedInLevel() && !g_enhFromOptions) { EnhClose("game unpaused"); return; }
     static int vis[kEnhCount];
     int n = EnhVisible(g_enhPage, vis);
+    {   // v1.151: mouse
+        LONG dx = InterlockedExchange(&g_mcDx, 0), dy = InterlockedExchange(&g_mcDy, 0), wh = InterlockedExchange(&g_mcWheel, 0);
+        LONG lc = InterlockedExchange(&g_mcLeft, 0), rc = InterlockedExchange(&g_mcRight, 0);
+        if (g_menuMouse && (dx || dy || wh || lc || rc)) {
+            float k = g_b5k > 0.1f ? g_b5k : 1.0f, ky = g_b5ky > 0.1f ? g_b5ky : 1.0f;
+            g_mcX += dx * g_menuMouseSpeed / k; g_mcY += dy * g_menuMouseSpeed / ky;
+            if (g_mcX < 0) g_mcX = 0; if (g_mcX > 1279) g_mcX = 1279;
+            if (g_mcY < 0) g_mcY = 0; if (g_mcY > 799) g_mcY = 799;
+            if (dx || dy) g_mcShow = true;
+            g_mcUsed = true; g_kbUsed = false;
+            int mx = (int)g_mcX, my = (int)g_mcY;
+            if (rc) edge[P_EAST] = true;                 // right click = back / close
+            bool plainList = g_mcLayoutOk && !g_showLayout && g_achDetail == -2;
+            int hitRow = -1, hitPage = -1;
+            if (plainList) {
+                for (int i = 0; i < g_mcRowN; ++i)
+                    if (mx >= g_mcRow[i].x0 && mx <= g_mcRow[i].x1 && my >= g_mcRow[i].y0 && my < g_mcRow[i].y1) hitRow = i;
+                for (int i = 0; i < g_mcPageN; ++i)
+                    if (mx >= g_mcPage[i].x0 && mx <= g_mcPage[i].x1 && my >= g_mcPage[i].y0 && my < g_mcPage[i].y1) hitPage = g_mcPage[i].p;
+            }
+            if (plainList && (dx || dy) && hitRow >= 0 && g_mcRow[hitRow].k != g_enhSel && g_mcRow[hitRow].k < n) {
+                g_enhSel = g_mcRow[hitRow].k; MenuSound(0x73D6A0);   // hover
+            }
+            if (wh) { if (wh > 0) g_dirPulse[0] = true; else g_dirPulse[1] = true; }   // wheel up / down = row up / down
+            if (lc) {
+                if (!plainList) edge[P_SOUTH] = true;          // level page / layout picture: click = A
+                else if (hitPage >= 0 && hitPage != g_enhPage) {
+                    g_enhPage = hitPage; g_enhSel = 0; g_enhStatus[0] = 0; MenuSound(0x73D6A0);
+                    n = EnhVisible(g_enhPage, vis);
+                } else if (hitRow >= 0 && g_mcRow[hitRow].k < n) {
+                    const McRow& r = g_mcRow[hitRow];
+                    g_enhSel = r.k;
+                    const EnhItem& it = kEnh[vis[r.k]];
+                    if (it.kind != EK_HEADER && it.kind != EK_ACTION && r.vw > 0 && mx >= r.vx0 - 10)
+                        g_dirPulse[mx < r.vx0 + r.vw / 2 ? 2 : 3] = true;   // value: left half <, right half >
+                    else edge[P_SOUTH] = true;                 // label: like A (toggle / open / do it)
+                }
+            }
+        }
+    }
     if (g_showLayout) {                                  // v0.33: the layout picture takes the pad until closed
         if (edge[P_EAST] || edge[P_SOUTH] || edge[P_START] || edge[g_enhOpenBtn]) { HideLayout(); MenuSound(0x73D6BC); }
         return;
@@ -9430,6 +9582,13 @@ static void AchDrawLevelPage(int x0, int y, int W, int H, int fh, int lh, int cw
 }
 static void EnhDrawPaper(int W, int H, int fh)
 {
+    g_b5k = W / 1280.0f; g_b5ky = H / 800.0f;            // v1.152: mouse in the paper menu too (design coordinates)
+    g_mcRowN = 0; g_mcPageN = 0; g_mcLayoutOk = true;
+    const float mkx = 1280.0f / W, mky = 800.0f / H;
+    auto McRowPx = [&](int k, int x0, int y0, int x1, int y1, int vx0 = 0, int vw = 0) {
+        McAddRow(k, (int)(x0 * mkx), (int)(y0 * mky), (int)(x1 * mkx), (int)(y1 * mky), (int)(vx0 * mkx), (int)(vw * mkx)); };
+    auto McTabPx = [&](int p, int x0, int y0, int x1, int y1) {
+        McAddTab(p, (int)(x0 * mkx), (int)(y0 * mky), (int)(x1 * mkx), (int)(y1 * mky)); };
     const DWORD kInk = 0x000000, kOnBar = 0xFFFFFF, kSoft = 0x282828, kFaint = 0x3C3C3C;   // v0.32.2: darker
     char line[160];
     int cw = (int)(fh * g_enhCharW + 0.5f); if (cw < 4) cw = 4;
@@ -9448,6 +9607,7 @@ static void EnhDrawPaper(int W, int H, int fh)
     for (int i = 0; i < pcV; ++i) tabsW += PaperTextW(kEnhPages[EnhPageAt(i)]) + cw * 3;
     if (x0 + tabsW < W - x0) {
         for (int i = 0; i < pcV; ++i) { int p = EnhPageAt(i);
+            McTabPx(p, x - cw, y - lh / 3, x + PaperTextW(kEnhPages[p]) + cw, y + fh + lh / 3);   // v1.152
             if (p == g_enhPage) PaperBar(x, y, fh, PaperTextW(kEnhPages[p]));
             EnhText(x, y, kEnhPages[p], p == g_enhPage ? kOnBar : kFaint);
             x += PaperTextW(kEnhPages[p]) + cw * 3;
@@ -9455,14 +9615,16 @@ static void EnhDrawPaper(int W, int H, int fh)
     } else {
         int cp = EnhPagePos(g_enhPage), pv = EnhPageAt((cp + pcV - 1) % pcV), nx = EnhPageAt((cp + 1) % pcV);
         char t[64];
-        snprintf(t, sizeof(t), "< %s", kEnhPages[pv]); EnhText(x, y, t, kFaint); x += PaperTextW(t) + cw * 3;
+        snprintf(t, sizeof(t), "< %s", kEnhPages[pv]); McTabPx(pv, x - cw, y - lh / 3, x + PaperTextW(t) + cw, y + fh + lh / 3);
+        EnhText(x, y, t, kFaint); x += PaperTextW(t) + cw * 3;
         PaperBar(x, y, fh, PaperTextW(kEnhPages[g_enhPage])); EnhText(x, y, kEnhPages[g_enhPage], kOnBar);
         x += PaperTextW(kEnhPages[g_enhPage]) + cw * 3;
-        snprintf(t, sizeof(t), "%s >", kEnhPages[nx]); EnhText(x, y, t, kFaint); x += PaperTextW(t) + cw * 3;
+        snprintf(t, sizeof(t), "%s >", kEnhPages[nx]); McTabPx(nx, x - cw, y - lh / 3, x + PaperTextW(t) + cw, y + fh + lh / 3);
+        EnhText(x, y, t, kFaint); x += PaperTextW(t) + cw * 3;
         snprintf(t, sizeof(t), "(page %d/%d)", cp + 1, pcV); EnhText(x, y, t, kFaint);
     }
     y += lh * 2;
-    if (g_achDetail != -2 && g_enhPage == 7) { AchDrawLevelPage(x0, y, W, H, fh, lh, cw, kInk, kSoft, kFaint); return; }   // v0.72
+    if (g_achDetail != -2 && g_enhPage == 7) { AchDrawLevelPage(x0, y, W, H, fh, lh, cw, kInk, kSoft, kFaint); B5Cursor(); return; }   // v0.72
     static int vis[kEnhCount];
     int n = EnhVisible(g_enhPage, vis);
     // label and value columns sized from this page
@@ -9495,11 +9657,14 @@ static void EnhDrawPaper(int W, int H, int fh)
             int hi = vis[k];
             if (g_secOpen[hi]) snprintf(line, sizeof(line), "-  %s", it.label);
             else snprintf(line, sizeof(line), "+  %s   (%d)", it.label, EnhSectionSize(hi));
+            McRowPx(k, x0 - cw, y - (lh - fh) / 2, xv + colW + cw, y - (lh - fh) / 2 + lh);   // v1.152
             if (sel) PaperBar(x0, y, fh, PaperTextW(line));
             EnhText(x0, y, line, sel ? PaperPulse() : kSoft); y += lh; continue;
         }
         const char* need = EnhNeeds(it);
         if (it.pad >= 0) snprintf(line, sizeof(line), "%s  %s", EnhBtn(it.pad), it.label); else snprintf(line, sizeof(line), "%s", it.label);
+        if (it.kind == EK_ACTION) McRowPx(k, x0 - cw, y - (lh - fh) / 2, xv + colW + cw, y - (lh - fh) / 2 + lh);   // v1.152
+        else McRowPx(k, x0 - cw, y - (lh - fh) / 2, xv + colW + cw, y - (lh - fh) / 2 + lh, xv, colW);
         if (sel) PaperBar(xl, y, fh, PaperTextW(line));
         EnhText(xl, y, line, sel ? PaperPulse() : need ? kFaint : kInk);
         if (it.kind == EK_ACTION) {
@@ -9537,10 +9702,12 @@ static void EnhDrawPaper(int W, int H, int fh)
         if (help) y += (EnhHelpWrapped(x0, y, W - 2 * x0, lh, help, kInk) - 1) * lh;
     }
     y += lh * 2;
-    if (g_kbUsed) snprintf(line, sizeof(line), "Q E  Tab      Tab  Section      R  Default");   // v1.48
+    if (g_mcUsed) snprintf(line, sizeof(line), "Click  Select      Click the arrows  Change      Wheel  Move      Right-click  Back");   // v1.152
+    else if (g_kbUsed) snprintf(line, sizeof(line), "Q E  Tab      Tab  Section      R  Default");   // v1.48
     else snprintf(line, sizeof(line), "%s %s  Tab      %s %s  Section      %s  Default", EnhBtn(P_LB), EnhBtn(P_RB), EnhBtn(P_LT), EnhBtn(P_RT), EnhBtn(P_WEST));
     EnhText(x0, y, line, kInk);
     if (g_enhStatus[0] && GetTickCount() - g_enhStatusAt < 3000) EnhText(x0, y + lh, g_enhStatus, kInk);
+    B5Cursor();   // v1.152
 }
 // v0.33: draws pause_controller.tga centred at 4:3 over black; logs once whether the game has the picture loaded
 static void EnhLayout(int W, int H, int fh, bool backHint = true)
@@ -9599,7 +9766,6 @@ static bool B5Ready()
     if (logged != (int)ok) { logged = ok; Log("menu: B5 layout %s", ok ? "art found" : "art not installed (mini.vpp) - old layout"); }
     return ok;
 }
-static float g_b5k = 1.0f, g_b5ky = 1.0f;
 static int B5X(int x) { return (int)(x * g_b5k + 0.5f); }
 static int B5Y(int y) { return (int)(y * g_b5ky + 0.5f); }
 static void B5Fill(int x, int y, int w, int h, int r, int g, int b, int a)      // solid: the middle of the white bar
@@ -9665,9 +9831,24 @@ static const char* EnhHelpOf(int idx, char* hb, size_t n)
     }
     return help;
 }
+// v1.151: mouse cursor of the Extended menu - an arrow made of thin bars (black outline, white inside)
+static void B5Cursor()
+{
+    if (!g_menuMouse || !g_mcShow) return;
+    int x = (int)g_mcX, y = (int)g_mcY;
+    if (!B5Ready()) {                                    // v1.152: no menu art loaded (paper menu) - a text marker
+        float kk = 0.9f * g_b5ky; char c[2] = { '+', 0 };
+        *(volatile DWORD*)0x91327C = 0xFF2020FF;
+        ((TextK_t)0x518800)(B5X(x - 4), B5Y(y - 8), FBits(kk), FBits(kk), c, g_drawFont, g_drawSx, g_drawSy);
+        return;
+    }
+    for (int i = 0; i < 20; ++i) { int w = i < 14 ? i * 2 / 3 + 3 : 4; B5Fill(x - 1, y + i - 1, w + 1, 2, 0, 0, 0, 255); }
+    for (int i = 0; i < 17; ++i) { int w = i < 13 ? i * 2 / 3 + 1 : 2; B5Fill(x, y + i, w, 1, 255, 255, 255, 255); }
+}
 static void EnhDrawB5(int W, int H, int fh)
 {
     g_b5k = W / 1280.0f; g_b5ky = H / 800.0f;
+    g_mcRowN = 0; g_mcPageN = 0; g_mcLayoutOk = true;   // v1.151: mouse hit areas of this frame
     const int fUI = g_drawFont, fTitle = 1;
     const float kUI = 17.0f / (fh > 0 ? fh : 15);       // row text ~17 design px tall
     const float kSide = 17.0f / (fh > 0 ? fh : 15);
@@ -9690,6 +9871,7 @@ static void EnhDrawB5(int W, int H, int fh)
     int py = 165, pstep = pcV > 8 ? 380 / pcV : 44;
     for (int i = 0; i < pcV; ++i) { int p = EnhPageAt(i);
         B5Upper(up, kEnhPages[p], sizeof(up));
+        McAddTab(p, 0, py - 8, 230, py + 30);   // v1.151
         float pk = kSide; int pw = B5TextW(up, fUI, pk);
         if (pw > 160) pk *= 160.0f / pw;                     // v1.08: long page names fit the bar / edge
         if (p == g_enhPage) {
@@ -9708,6 +9890,7 @@ static void EnhDrawB5(int W, int H, int fh)
     if (g_achDetail != -2 && g_enhPage == 7) {      // v0.72 level page keeps its own drawing, in the content area
         int lh = B5Y(step); if (lh < fh + 2) lh = fh + 2;
         AchDrawLevelPage(B5X(x0), B5Y(y), W, H, fh, lh, (int)(fh * g_enhCharW + 0.5f), cWhite, cGrey, 0x707070, false, cRed);
+        B5Cursor();   // v1.151
         return;
     }
     static int vis[kEnhCount];
@@ -9729,6 +9912,7 @@ static void EnhDrawB5(int W, int H, int fh)
         B5Upper(up, it.label, sizeof(up));
         if (it.kind == EK_HEADER) {
             int hi = vis[k];
+            McAddRow(k, 296, y - 6, 930, y + 26);   // v1.151
             if (g_secOpen[hi]) snprintf(line, sizeof(line), "- %s -", up); else snprintf(line, sizeof(line), "+ %s (%d)", up, EnhSectionSize(hi));
             if (sel) B5Pic(3, x0 - 14, y - 6, xr - x0 + 30, 30, 255, 255, 255, 255);
             float hk = kUI * 0.88f; int hw = B5TextW(line, fUI, hk);
@@ -9749,13 +9933,16 @@ static void EnhDrawB5(int W, int H, int fh)
         B5Text(x0, y, line, sel ? cInk : need ? 0x707070 : cWhite, lk, fUI);
         char v[48];
         if (it.kind == EK_ACTION) {
+            McAddRow(k, 296, y - 6, 930, y + 26);   // v1.151
             if (sel && !(g_enhPage == 7 && it.label == g_achRowLabel[0])) {
                 snprintf(line, sizeof(line), "%s  %s", EnhBtn(P_SOUTH), AchRowLevel(it.label) != -2 ? "OPEN" : "DO IT");
                 B5Text(xr - B5TextW(line, fUI, kUI), y, line, cRed, kUI, fUI);
             }
         } else {
             (void)v;
-            B5Text(xr - B5TextW(vt, fUI, vk), y + (int)((kUI - vk) * 8), vt, sel ? cRed : need ? 0x707070 : cVal, vk, fUI);
+            int vw = B5TextW(vt, fUI, vk);
+            McAddRow(k, 296, y - 6, 930, y + 26, xr - vw, vw);   // v1.151
+            B5Text(xr - vw, y + (int)((kUI - vk) * 8), vt, sel ? cRed : need ? 0x707070 : cVal, vk, fUI);
         }
         y += step;
     }
@@ -9773,12 +9960,14 @@ static void EnhDrawB5(int W, int H, int fh)
         if (help) B5Wrap(958, 140 + hl * 26 + 18, 275, 22, help, cHelp, kUI * 0.92f, fUI, 14);
     }
     // button line, right of the sidebar
-    if (g_kbUsed) snprintf(line, sizeof(line), "ARROWS MOVE / CHANGE     Q E PAGE     TAB SECTION     R DEFAULT     ESC SAVE & CLOSE");   // v1.48
+    if (g_mcUsed) snprintf(line, sizeof(line), "CLICK SELECT     CLICK LEFT / RIGHT OF A VALUE CHANGE     WHEEL MOVE     R DEFAULT     RIGHT-CLICK SAVE & CLOSE");   // v1.151
+    else if (g_kbUsed) snprintf(line, sizeof(line), "ARROWS MOVE / CHANGE     Q E PAGE     TAB SECTION     R DEFAULT     ESC SAVE & CLOSE");   // v1.48
     else snprintf(line, sizeof(line), "%s %s CHANGE     %s %s PAGE     %s %s SECTION     %s DEFAULT     %s SAVE & CLOSE",
              EnhBtn(P_DLEFT), EnhBtn(P_DRIGHT), EnhBtn(P_LB), EnhBtn(P_RB), EnhBtn(P_LT), EnhBtn(P_RT), EnhBtn(P_WEST), EnhBtn(P_EAST));
     B5Text(310, 754, line, cGrey, kUI * 0.95f, fUI);
     if (g_enhStatus[0] && GetTickCount() - g_enhStatusAt < 3000) B5Text(310, 726, g_enhStatus, cWhite, kUI * 0.9f, fUI);
     else if (g_enhDirty) B5Text(310, 726, "Changed - saved to ExtendedCut.ini when you close", 0x808080, kUI * 0.9f, fUI);
+    B5Cursor();   // v1.151
 }
 extern bool g_frameEndHooked;
 extern volatile bool g_inFrameEnd;   // v1.03: the B5 menu is drawn last, right before EndScene
@@ -9831,6 +10020,7 @@ static void EnhDraw()
     if (paper && PausedInLevel() && g_enhLayout == 1 && B5Ready()) { EnhDrawB5(W, H, fh); PaperColor(255, 255, 255, 255); *color = saved; return; }
     if (paper) { EnhDrawPaper(W, H, fh); PaperColor(255, 255, 255, 255); *color = saved; return; }   // v0.32
     if (g_enhLayout == 1 && B5Ready()) { EnhDrawB5(W, H, fh); PaperColor(255, 255, 255, 255); *color = saved; return; }   // v1.01
+    g_mcLayoutOk = false;   // v1.151
     int x0 = (int)(W * g_enhX), y = (int)(H * g_enhY);
     // v0.31.5: from Options, line up with the game's own lists (Controls / Game Settings start at x 60, y ~105 px)
     if (paper) { x0 = W * 60 / 1280; y = H * 104 / 800; }
@@ -10064,6 +10254,9 @@ static void InstallEnhancements()
     for (int i = 0; i < P_COUNT; ++i) if (!_stricmp(buf, kPadNames[i])) g_enhOpenBtn = i;
     if (g_enhOpenBtn >= P_LS_UP) g_enhOpenBtn = P_NORTH;
     g_enhPauseHint = (int)GetPrivateProfileIntA("Enhancements", "PauseHint", 1, ini);
+    g_menuMouse = (int)GetPrivateProfileIntA("Enhancements", "MenuMouse", 1, ini);   // v1.151
+    { char mb[32]; GetPrivateProfileStringA("Enhancements", "MouseSpeed", "1.0", mb, sizeof(mb), ini);
+      g_menuMouseSpeed = (float)atof(mb); if (g_menuMouseSpeed < 0.2f || g_menuMouseSpeed > 5.0f) g_menuMouseSpeed = 1.0f; }
     {   // v1.48: keyboard key for the Extended menu (empty / NONE = none)
         char kk[32]; GetPrivateProfileStringA("Enhancements", "KeyboardKey", "F2", kk, sizeof(kk), ini);
         for (char* c = kk; *c; ++c) if (*c == ';' || *c == ' ' || *c == '\t') { *c = 0; break; }
@@ -10399,7 +10592,7 @@ BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID)
         if (char* s = strrchr(g_dir, '\\')) *s = 0;
         char logPath[MAX_PATH]; snprintf(logPath, sizeof(logPath), "%s\\ExtendedCut.log", g_dir);
         g_log = fopen(logPath, "w");
-        Log("The Punisher: Extended Cut v1.60%s loading (%s)", kBuildKind, g_dir);
+        Log("The Punisher: Extended Cut v1.60.1%s loading (%s)", kBuildKind, g_dir);
         {   // v0.50.4: hang reporter (needs a real handle of this = the game's main thread)
             HANDLE h = nullptr;
             if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h,

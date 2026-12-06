@@ -104,11 +104,20 @@ Meat hook: Meat Packing Plant, grab a thug and take him to the wall hooks or the
      Esc or Backspace (or F2 again) ..... save and close
    Changes work at once and are saved to scripts\Extended Cut\ExtendedCut.ini when you close the menu.
    The line at the bottom of the menu shows these keys once you use the keyboard (pad buttons again when you press
-   a controller button). The mouse is not used in the menu. While the menu is open the game gets no key presses.
+   a controller button). While the menu is open the game gets no key presses.
+   MOUSE in the menu (0.3.7): move the mouse and a cursor shows up; the row under it is highlighted.
+     Left click a row ................... switch / open / do it
+     Left click the left / right half of a value ... change it down / up
+     Left click a tab ................... that tab
+     Mouse wheel ........................ up / down;  Right click: save and close
+     (ExtendedCut.ini -> [Enhancements] MenuMouse=0 turns it off, MouseSpeed=1.0 = cursor speed)
    Another key: ExtendedCut.ini -> [Enhancements] KeyboardKey=F2 (any key name: F3, F6, M, NUMPAD0 ...; NONE = off).
    Keys already taken: F1 = the game's Help, F9 = photo mode.
    With a controller nothing changes (Start, then Y); controller and keyboard can both be used, also in the same
    visit to the menu.
+   WALK KEY (0.3.7): hold Left Alt + W A S D (or the arrows) to walk instead of run, like a half-pushed stick.
+   Let go of Alt to run again. Extended menu -> Controls: "Keyboard walk key" (on / off) and "Walk speed";
+   another key: ExtendedCut.ini -> [Settings] WalkKey (165 Right Alt, 20 Caps Lock, 162 Left Ctrl).
 
 ---------------------------------------------------------------------
 5. STEAM DECK
