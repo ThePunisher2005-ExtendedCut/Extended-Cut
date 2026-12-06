@@ -75,7 +75,7 @@ a file since, that file is left alone and the list says so).
 4. IN GAME
 ---------------------------------------------------------------------
 Extended Menu: press Start (pause), then Y. Or from the in-game menu: Options -> Extended Menu (paper look, like the
-main menu). Keyboard and mouse only (no controller): see 4a below.
+main menu). Every button and key: 4a (controller), 4b (keyboard and mouse), 4c (photo mode).
 Tabs (LB / RB): Controls, Gameplay, Gore, HUD & Display, Restored content, Cheats & Debug, Costume. LT / RT jump
 between sections, A opens / closes a section. Changes save to scripts\ExtendedCut.ini; X = back to the default of
 the highlighted setting.
@@ -83,41 +83,84 @@ Costume tab: Outfit (Level's own / Trench coat / T-shirt), Costume (your costume
 middle of a level), In-game skulls, Reload costume files, Weapon Skin. Costumes come from the Costume Launcher
 (separate download): its "Send changes to the game" / "Send whole library to the game" buttons put them into
 scripts\Extended Cut\Costumes. The PC version's exclusive T-shirt skins are there as PC Exclusive 1980 / 1990 / 2000.
-Photo mode: L3 + R3 (keyboard: F9, [Photo] Key in the ini).
+Photo mode: L3 + R3 (keyboard: F9) - every button is in 4c below.
 Blowtorch: Chop Shop (first level), grab a thug and take him to the welding torch - the skull marks the spot.
 Tiki torch impale: the Zoo's tiki bar torches (environment quick kill).
 Meat hook: Meat Packing Plant, grab a thug and take him to the wall hooks or the hook racks.
 
-4a. KEYBOARD AND MOUSE ONLY (no controller needed, 0.3.1)
-   Open the Extended Menu - two ways, both in a level:
-     a) Press Pause (the Pause / Break key). The pause screen shows "F2  Extended Menu" at the bottom left.
-        Press F2.
-     b) Press Esc (in-game menu) -> Options -> Extended Menu. Use this if your keyboard has no Pause key (many
-        laptops) - it is the same menu, on the notebook paper.
+4a. CONTROLLER - EXTENDED MENU
+   Open:   in a level press Start (pause screen), then Y.
+           Or the in-game menu -> Options -> Extended Menu (also in the main menu: Options -> Extended Menu).
    In the menu:
+     D-pad / left stick up, down ........ move between rows
+     D-pad / left stick left, right ..... change the highlighted setting
+     A .................................. switch a setting, open / close a section, open an achievement level
+     LB / RB ............................ previous / next tab
+     LT / RT ............................ jump to the previous / next section
+     X .................................. put the highlighted setting back to its default
+     B (or Y, or Start) ................. save and close (back to the pause screen)
+
+4b. KEYBOARD AND MOUSE (no controller needed)
+   OPEN THE EXTENDED MENU - three ways, all in a level:
+     a) F2 during play (0.3.7). The game pauses and the menu opens. Closing the menu un-pauses the game -
+        you are straight back in the action.
+     b) Pause (the Pause / Break key), then F2. The pause screen shows "F2  Extended Menu" at the bottom left.
+        Closing the menu takes you back to the pause screen.
+     c) Esc (the game's in-game menu) -> Options -> Extended Menu - the same menu, on the notebook paper.
+   Esc during play opens the game's own in-game menu, not ours.
+   KEYS IN THE MENU:
      Up / Down arrows  (or W / S) ....... move between rows
      Left / Right arrows (or A / D) ..... change the highlighted setting; on a section heading: open / close it
-     Enter or Space ..................... open / close a section, switch a setting, open an achievement level
+     Enter or Space ..................... switch a setting, open / close a section, open an achievement level
      Q / E  (or Page Up / Page Down) .... previous / next tab
      Tab / Shift + Tab .................. jump to the next / previous section
      R or Delete ........................ put the highlighted setting back to its default
      Esc or Backspace (or F2 again) ..... save and close
+   MOUSE IN THE MENU (0.3.7) - move the mouse and a cursor shows up; the row under it is highlighted:
+     Left click a row ................... switch it / open the section / do it
+     Left click the LEFT half of a value  change it one step back / down
+     Left click the RIGHT half of a value change it one step forward / up
+     Left click a tab ................... go to that tab
+     Mouse wheel ........................ move up / down
+     Right click ........................ save and close
    Changes work at once and are saved to scripts\Extended Cut\ExtendedCut.ini when you close the menu.
-   The line at the bottom of the menu shows these keys once you use the keyboard (pad buttons again when you press
-   a controller button). While the menu is open the game gets no key presses.
-   MOUSE in the menu (0.3.7): move the mouse and a cursor shows up; the row under it is highlighted.
-     Left click a row ................... switch / open / do it
-     Left click the left / right half of a value ... change it down / up
-     Left click a tab ................... that tab
-     Mouse wheel ........................ up / down;  Right click: save and close
-     (ExtendedCut.ini -> [Enhancements] MenuMouse=0 turns it off, MouseSpeed=1.0 = cursor speed)
-   Another key: ExtendedCut.ini -> [Enhancements] KeyboardKey=F2 (any key name: F3, F6, M, NUMPAD0 ...; NONE = off).
-   Keys already taken: F1 = the game's Help, F9 = photo mode.
-   With a controller nothing changes (Start, then Y); controller and keyboard can both be used, also in the same
-   visit to the menu.
-   WALK KEY (0.3.7): hold Left Alt + W A S D (or the arrows) to walk instead of run, like a half-pushed stick.
-   Let go of Alt to run again. Extended menu -> Controls: "Keyboard walk key" (on / off) and "Walk speed";
-   another key: ExtendedCut.ini -> [Settings] WalkKey (165 Right Alt, 20 Caps Lock, 162 Left Ctrl).
+   The line at the bottom of the menu shows the keys you are using (pad buttons again when you press a controller
+   button). While the menu is open the game gets no key presses or clicks. Controller, keyboard and mouse can all be
+   used, also in the same visit to the menu.
+   WALK KEY (0.3.7): hold Left Alt + W A S D (or the arrows) = Frank walks instead of running, like a half-pushed
+   stick. Let go of Alt = run again. Extended menu -> Controls: "Keyboard walk key" (on / off) and "Walk speed"
+   (0.35 = slow walk, 0.45 = light jog). Keyboard only - your controller's own walk (half-pushed stick) is unchanged.
+   SETTINGS IN ExtendedCut.ini (only if you want other keys):
+     [Enhancements] KeyboardKey=F2 ...... menu key (any key name: F3, F6, M, NUMPAD0 ...; NONE = off)
+     [Enhancements] MenuMouse=1 ......... 0 = no mouse in the menu;  MouseSpeed=1.0 = cursor speed (0.2 - 5)
+     [Settings] WalkKey=164 ............. walk key: 164 Left Alt, 165 Right Alt, 20 Caps Lock, 162 Left Ctrl
+     [Photo] Key=F9 ..................... photo mode key
+   Keys already taken: F1 = the game's Help, F2 = Extended menu, F9 = photo mode, Esc = the game's in-game menu.
+
+4c. PHOTO MODE (free camera, the HUD is hidden)
+   Photo mode starts FROZEN (0.3.7): the whole game stops dead - bodies mid-fall, blood in the air - with no pause
+   menu and no dim, and sound effects and voices pause too. Fly the camera around the frozen moment.
+                                    CONTROLLER                 KEYBOARD AND MOUSE
+     Start / leave photo mode ..... L3 + R3 (*)                F9
+     Leave photo mode ............. B                          Backspace (or F9)
+     Move the camera .............. left stick                 W A S D
+     Camera up / down ............. RT / LT                    E / Q
+     Look around .................. right stick                mouse, or the arrow keys
+     Slow (fine) / fast ........... hold LB / hold RB          hold Ctrl / hold Shift
+     Zoom in / out ................ D-pad up / D-pad down      wheel up / down, or Page Up / Page Down
+     Freeze on / off .............. Y                          F
+     One frame forward (frozen) ... tap D-pad right            tap . (period)
+     Play while held (frozen) ..... hold D-pad right           hold . (period)
+   (*) L3 + R3 = click both sticks in at the same time.
+   Freeze off = the game runs at normal speed and you keep the free camera.
+   "One frame forward": each tap moves the game on by one frame, to catch the exact moment. Holding it for more
+   than 0.4 s plays the game at normal speed (with sound) until you let go - then it is frozen again.
+   Take the picture with your usual screenshot key (Steam: F12; Windows: Print Screen or Win + Shift + S;
+   Steam Deck: Steam + R1).
+   Pause (Start / Pause key) works in photo mode; the camera ignores input until you resume. Leave photo mode
+   before opening the Extended menu.
+   Extended menu -> Gameplay tab, "Photo mode" section: "Photo move speed", "Photo turn speed", "Photo invert up/down",
+   "Photo true freeze" (Off = the old slow motion instead of a full stop), "Photo pauses sounds".
 
 ---------------------------------------------------------------------
 5. STEAM DECK

@@ -1,6 +1,14 @@
 CHANGELOG
 =========
-0.3.7 (hotfix, Dec 2026) - plugin v1.60.1
+0.3.7 (hotfix, Dec 2026) - plugin v1.60.2
+- NEW: F2 during play opens the Extended menu (many keyboards have no Pause key, and Esc is the game's own menu).
+  The game pauses for it; closing the menu un-pauses the game. Pause, then F2 still works as before.
+- NEW: photo mode true freeze. Photo mode now stops the game dead (bodies mid-fall, blood in the air) instead of
+  the old x1000 slow motion that made ragdolls float off. D-pad right / . (period): tap = one frame forward,
+  hold = play at normal speed. Sound effects and voices pause while frozen and play while you step.
+  Extended menu -> Gameplay -> Photo mode: "Photo true freeze" (Off = the old slow motion), "Photo pauses sounds".
+  [Photo] Freeze=1, PauseSounds=1.
+- README section 4 now lists every button and key: 4a controller, 4b keyboard and mouse, 4c photo mode.
 - NEW: mouse in the Extended menu (a tester could not click it). Both looks: the dark menu (pause + F2 / Y) and the
   notebook paper (Options -> Extended Menu, main menu or in a level). Move the mouse = a cursor + the row under it
   is highlighted; left click a row = switch / open / do it; click the left / right half of a value = change it;

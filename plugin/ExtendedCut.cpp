@@ -662,7 +662,43 @@ static void LogPairPlacement(const char* why)
 }
 static float g_photoRot[9];
 static float g_photoPos[3], g_photoYaw = 0, g_photoPitch = 0;
+// v1.64: TRUE freeze. The game's world update 0x45E080 starts with "call 0x461CC0" (is paused): Hook_SimPaused says
+// "paused" while photo mode is frozen (after running the camera update 0x406C90 itself), so the world stops dead with no
+// menu and no dim. Clocks held like the pause (0x524D20 / 0x525B30). Frame step: D-pad right / "." = one world update,
+// held > 0.4 s = keeps playing. [Photo] Freeze=1 (0 = the old slow motion).
+static int   g_photoTrueFreeze = 1;
+static int   g_photoStepFrames = 0;
+static bool  g_photoClocksHeld = false;
 static bool  g_photoFreeze = true;
+// v1.148: sound effects and voices pause while frozen (the pause screen's own call 0x53A810(1, -1), counted).
+// v1.149: they play while D-pad right / "." is held. [Photo] PauseSounds=1.
+static int   g_photoPauseSounds = 1;
+static bool  g_photoSoundsHeld = false;
+static bool  g_photoStepHeld = false;
+static void PhotoPauseSounds(bool on)
+{
+    if (on && (!g_photoPauseSounds || g_photoStepHeld)) on = false;
+    if (on == g_photoSoundsHeld) return;
+    __try { ((void (__cdecl*)(char, int))0x53A810)(on ? 1 : 0, -1); g_photoSoundsHeld = on; } __except (1) {}
+}
+static void PhotoHoldClocks(bool on)
+{
+    if (on == g_photoClocksHeld) { PhotoPauseSounds(on); return; }
+    __try {
+        if (on) { ((void (__cdecl*)())0x524D20)(); ((void (__cdecl*)())0x525B30)(); }
+        else    { ((void (__cdecl*)())0x524D30)(); ((void (__cdecl*)())0x525B40)(); }
+        g_photoClocksHeld = on;
+    } __except (1) {}
+    PhotoPauseSounds(on);
+}
+static char __cdecl Hook_SimPaused()
+{
+    char paused = ((char (__cdecl*)())0x461CC0)();
+    if (paused || !g_photo || !g_photoFreeze || !g_photoTrueFreeze) return paused;
+    if (g_photoStepFrames > 0) { --g_photoStepFrames; return 0; }
+    __try { ((void (__cdecl*)())0x406C90)(); } __except (1) {}    // the camera still updates (photo camera applied there)
+    return 1;
+}
 static DWORD g_photoEnt = 0;            // v1.19: the player entity when photo mode started (a new one = level restarted)
 // v0.49 camera tool (altar camera): X = save the camera to the log, D-pad up / down = lens zoom (FOV).
 // FOV: global float 0x61F930 (set from the scene's +0x214, 60.0), copied to the camera block 0x67AEFC at 0x406E63.
@@ -782,6 +818,7 @@ static void PhotoExit()
         *(volatile float*)0x6769FC = 1.0f;
         *(volatile BYTE*)0x736738 = 0;
     } __except (1) {}
+    g_photoStepHeld = false; PhotoHoldClocks(false); g_photoStepFrames = 0;          // v1.64
     g_photo = false;
     for (int i = 0; i < P_COUNT; ++i) if (g_raw[i]) g_padIgnore[i] = true;
     Log("photo mode off");
@@ -839,7 +876,7 @@ static void PhotoFrame()
         if (ent != g_photoEnt || !(lvl & 1)) { Log("photo mode: the level restarted / ended"); PhotoExit(); comboWas = combo; wasPaused = false; return; }
     }
     if (paused) {
-        if (g_photo && !wasPaused) { __try { *(volatile float*)0x6769FC = 1.0f; } __except (1) {} Log("photo mode: game paused (camera input off until you resume)"); }
+        if (g_photo && !wasPaused) { __try { *(volatile float*)0x6769FC = 1.0f; } __except (1) {} g_photoStepHeld = false; PhotoHoldClocks(false); Log("photo mode: game paused (camera input off until you resume)"); }
         wasPaused = true; comboWas = combo; yWas = g_raw[P_NORTH]; return;
     }
     if (wasPaused) { wasPaused = false; bBlock = g_raw[P_EAST]; yWas = g_raw[P_NORTH]; comboWas = combo; }
@@ -858,6 +895,16 @@ static void PhotoFrame()
     if ((g_raw[P_EAST] && !combo && !bBlock) || kLeave) { PhotoExit(); return; }
     if ((g_raw[P_NORTH] && !yWas) || kFreeze) g_photoFreeze = !g_photoFreeze;
     yWas = g_raw[P_NORTH];
+    {   // v1.64: frame step (true freeze only): tap = one frame, hold = keep going
+        static bool stWas = false; static DWORD stDown = 0;
+        bool st = g_raw[P_DRIGHT] || PhotoKey(VK_OEM_PERIOD);
+        if (g_photoFreeze && g_photoTrueFreeze) {
+            if (st && !stWas) { g_photoStepFrames = 1; stDown = now; }
+            else if (st && now - stDown > 400) g_photoStepFrames = 1;
+        }
+        stWas = st;
+        g_photoStepHeld = st && g_photoFreeze && g_photoTrueFreeze;   // v1.149: sounds run while it is held
+    }
     // v0.49: is something else moving the camera (e.g. an interrogation camera)? compare with what we wrote
     __try {
         volatile float* cp = (volatile float*)0x67AB6C;
@@ -929,13 +976,14 @@ static void PhotoFrame()
     const float* r = g_photoRot; const float* f = g_photoRot + 6;
     for (int i = 0; i < 3; ++i) g_photoPos[i] += (r[i] * lx - f[i] * ly) * speed * dt;
     g_photoPos[1] += (rt - lt) * speed * dt;
+    PhotoHoldClocks(g_photoFreeze && g_photoTrueFreeze);  // v1.64
     PhotoRemote();                                       // v0.76 dev: camera from photo_cam.txt (stump viewer)
     __try {
         volatile float* pos = (volatile float*)0x67AB6C;
         for (int i = 0; i < 3; ++i) pos[i] = g_photoPos[i];
         volatile float* rot = (volatile float*)0x67AB78;      // v0.49.1: interrogation cameras skip the copy
         for (int i = 0; i < 9; ++i) rot[i] = g_photoRot[i];
-        *(volatile float*)0x6769FC = g_photoFreeze ? 1000.0f : 1.0f;
+        *(volatile float*)0x6769FC = g_photoFreeze && !g_photoTrueFreeze ? 1000.0f : 1.0f;   // v1.64: true freeze = world update skipped
         *(volatile BYTE*)0x736738 = 1;
     } __except (1) {}
 }
@@ -7768,6 +7816,8 @@ static void InstallBeta(const char* ini)
           GetPrivateProfileStringA("Photo", "TurnSpeed", "1.0", pv, sizeof(pv), ini); g_photoTurnSpeed = (float)atof(pv);
           if (g_photoTurnSpeed < 0.2f || g_photoTurnSpeed > 3.0f) g_photoTurnSpeed = 1.0f;
           g_photoInvertY = (int)GetPrivateProfileIntA("Photo", "InvertY", 0, ini) ? 1 : 0;
+          g_photoTrueFreeze = (int)GetPrivateProfileIntA("Photo", "Freeze", 1, ini) ? 1 : 0;      // v1.64
+          g_photoPauseSounds = (int)GetPrivateProfileIntA("Photo", "PauseSounds", 1, ini) ? 1 : 0; // v1.148
           char pk[32] = "F9"; GetPrivateProfileStringA("Photo", "Key", "F9", pk, sizeof(pk), ini);   // v1.21
           for (char* c = pk; *c; ++c) if (*c == ';' || *c == ' ') { *c = 0; break; }
           Target t = ParseTarget(pk); g_photoKeyVk = t.kind == T_KEY ? t.value : 0;
@@ -8292,6 +8342,8 @@ static const EnhItem kEnh[] = {
     { 1, "Photo move speed",      EK_FLOAT, &g_photoMoveSpeed, 0.2f, 6.0f, 0.2f, 1, "Photo", "MoveSpeed", "Free camera move speed in metres a second (LB = slow, RB = fast)" },
     { 1, "Photo turn speed",      EK_FLOAT, &g_photoTurnSpeed, 0.2f, 3.0f, 0.1f, 1, "Photo", "TurnSpeed", "Free camera look speed (LB = fine)" },
     { 1, "Photo invert up/down",  EK_TOGGLE, &g_photoInvertY, 0, 1, 1, 0, "Photo", "InvertY", "On = right stick up looks down" },
+    { 1, "Photo true freeze",     EK_TOGGLE, &g_photoTrueFreeze, 0, 1, 1, 0, "Photo", "Freeze", "On = the game stops dead (D-pad right / . = one frame, hold = play). Off = the old slow motion" },
+    { 1, "Photo pauses sounds",   EK_TOGGLE, &g_photoPauseSounds, 0, 1, 1, 0, "Photo", "PauseSounds", "On = sound effects and voices pause while photo mode has the game frozen, like the pause screen" },
     { 1, "Developer", EK_HEADER, nullptr, 0, 0, 0, 0, nullptr, nullptr, nullptr },
     { 1, "Developer mode",        EK_TOGGLE, &g_devMode, 0, 1, 1, 0, "Enhancements", "DeveloperMode", "On = the Cheats & Debug tab (console cheats, position save / load, logging) is shown" },
     { 2, "Presets", EK_HEADER, nullptr, 0, 0, 0, 0, nullptr, nullptr, nullptr },
@@ -9180,11 +9232,19 @@ static void OptionsPaperBig(bool big)
         }
     } __except (1) { Log("options: paper rect not reachable"); }
 }
+// v1.153: the keyboard key (F2) also works DURING PLAY - many keyboards have no Pause key, and Esc is the game's
+// own in-game menu. F2 taps the game's Pause key (scan 0x45, like the pad's Start), the menu opens as soon as the
+// plain pause screen is up; closing a menu opened this way taps Pause again (back to the game).
+static int   g_pauseTap = 0;            // 1 = Pause key is down (released on the next update)
+static DWORD g_kbOpenWait = 0;          // F2 pressed in play: open the menu when the pause screen shows (until this time)
+static bool  g_kbAutoPaused = false;    // the open menu paused the game itself -> unpause on close
+static void TapPauseKey() { GameKeyEvent(0x45, 1); g_pauseTap = 1; }
 static void EnhClose(const char* why)
 {
     if (g_enhDirty) { if (EnhSave()) g_enhDirty = false; }
     EnhStateSave();                                 // v0.56: tab, row, open sections
     g_enhOpen = false;
+    if (g_kbAutoPaused) { g_kbAutoPaused = false; if (PausedInLevel() && !g_enhFromOptions) TapPauseKey(); }   // v1.153: back to the game
     if (g_showLayout) HideLayout();
     if (g_enhFromOptions) *(volatile int*)(0x74B938 + 0x60) = 3;   // v0.31.4: Extended Menu selected again
     g_enhFromOptions = false;
@@ -9203,6 +9263,7 @@ static void MenuSound(DWORD global)
 }
 static void EnhUpdate()
 {
+    if (g_pauseTap) { GameKeyEvent(0x45, 0); g_pauseTap = 0; }   // v1.153
     if (g_devMenuPreview != -99 && g_devMenuPreview != -98) {   // v0.72 dev: show the Achievements tab while paused, no pad
         if (PausedInLevel()) { EcHookWindow(); if (!g_enhStateLoaded) EnhStateLoad(); }   // v1.13 / v1.16 (dev preview: keyboard filter, open sections)
         if (PausedInLevel() && g_devMenuPreview >= 300) { g_enhFromOptions = false; g_enhOpen = true; g_enhPage = (g_devMenuPreview - 300) % 10; g_achDetail = -2; g_enhSel = g_devMenuPreview >= 310 ? 6 : 3; }   // v1.03 dev: 300+page = that page
@@ -9227,7 +9288,14 @@ static void EnhUpdate()
             if (pid == GetCurrentProcessId()) k = (GetAsyncKeyState(g_menuKeyVk) & 0x8000) != 0;
         }
         if (k && !kWas && !g_photo && PlainPause()) {
-            g_kbUsed = true; g_enhFromOptions = false; EnhOpen(); Log("enhancements menu: opened with the keyboard key");
+            g_kbUsed = true; g_enhFromOptions = false; g_kbAutoPaused = false; EnhOpen(); Log("enhancements menu: opened with the keyboard key");
+        } else if (k && !kWas && !g_photo && !g_kbOpenWait && (*(volatile BYTE*)0x759BDC & 1) && !*(volatile BYTE*)0x736109) {
+            TapPauseKey(); g_kbOpenWait = GetTickCount() + 1500;          // v1.153: in play - pause first
+            Log("enhancements menu: keyboard key in play - pausing the game");
+        }
+        if (g_kbOpenWait) {
+            if (PlainPause()) { g_kbOpenWait = 0; g_kbUsed = true; g_enhFromOptions = false; g_kbAutoPaused = true; EnhOpen(); Log("enhancements menu: opened with the keyboard key (game paused for it)"); }
+            else if ((LONG)(GetTickCount() - g_kbOpenWait) > 0) { g_kbOpenWait = 0; Log("enhancements menu: pause screen did not show - menu not opened"); }
         }
         kWas = k;
         return;
@@ -10592,7 +10660,7 @@ BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID)
         if (char* s = strrchr(g_dir, '\\')) *s = 0;
         char logPath[MAX_PATH]; snprintf(logPath, sizeof(logPath), "%s\\ExtendedCut.log", g_dir);
         g_log = fopen(logPath, "w");
-        Log("The Punisher: Extended Cut v1.60.1%s loading (%s)", kBuildKind, g_dir);
+        Log("The Punisher: Extended Cut v1.60.2%s loading (%s)", kBuildKind, g_dir);
         {   // v0.50.4: hang reporter (needs a real handle of this = the game's main thread)
             HANDLE h = nullptr;
             if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h,
@@ -10731,6 +10799,7 @@ BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID)
         PatchCall(0x4C3489, (void*)Hook_ExpandText, 0x4678E0);
         InstallRumble();      // v0.14: rumble (your shots per weapon, camera shakes)
         PatchCall(0x406C9E, (void*)Wrap_CameraUpdate, 0x406A50);   // v0.49.3: photo camera after every camera mode
+        PatchCall(0x45E080, (void*)Hook_SimPaused, 0x461CC0);      // v1.64: photo mode true freeze
         InstallHudScale();     // v0.42: HUD size (after every other picture hook, so those keep their call sites)
         InstallEnhancements(); // v0.20: in-game enhancements menu (pause screen)
         Log("decal layers %d, decal logging %s", g_decalLayers, g_decalDiag ? "on" : "off");
