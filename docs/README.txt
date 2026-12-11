@@ -49,9 +49,11 @@ What gets installed:
    font       Xbox / PlayStation / Steam Deck button icons for the on-screen prompts (misc.vpp)
    pictures   Xbox / Steam Deck stick pictures, rebuilt icons, 2004 lifebar, early development HUD (mini.vpp)
    blowtorch  the cut blowtorch interrogation in Chop Shop (Chop1.vpp)
+   timessquare  the cut Crack House cutscene line "Times Square's like Disneyland." (nycracka.vpp)
    hooks      the meat-hook quick kill in the Meat Packing Plant (Meat1.vpp, built from your own level files) and
               the blood drip / pool of the tiki torch kill in the Zoo (zoo1.vpp)
    stumps     the restored gib stumps for Gore -> "Gib stumps" (built from your own mini.vpp; the game's own stay)
+   gorefx     the gun interrogation blood pool and the bigger head gib piece (made from your own files, mini.vpp)
    menuart    the Extended menu's pictures and the main menu's notebook paper (copied from your own game files)
    blackcolt  the Punisher's own Colt .45 in black, enemies keep the normal one (made from your own Colt texture;
               Extended menu -> Costume -> Weapon Skin -> Colt .45: 04 Movie)
@@ -85,8 +87,10 @@ middle of a level), In-game skulls, Reload costume files, Weapon Skin. Costumes 
 scripts\Extended Cut\Costumes. The PC version's exclusive T-shirt skins are there as PC Exclusive 1980 / 1990 / 2000.
 Photo mode: L3 + R3 (keyboard: F9) - every button is in 4c below.
 Blowtorch: Chop Shop (first level), grab a thug and take him to the welding torch - the skull marks the spot.
-Tiki torch impale: the Zoo's tiki bar torches (environment quick kill).
-Meat hook: Meat Packing Plant, grab a thug and take him to the wall hooks or the hook racks.
+Tiki torch impale: Zoo (first level), grab a thug and take him to a tiki bar torch.
+Meat hook: Meat Packing Plant (first level), grab a thug and take him to the wall hooks or the hook racks.
+(Environment kills only start while you hold a thug as a human shield. The tiki torch and meat hook kills live in
+the tables: if you install the Gore Patch again later, run Install again too - the blowtorch keeps working.)
 
 4a. CONTROLLER - EXTENDED MENU
    Open:   in a level press Start (pause screen), then Y.
@@ -151,7 +155,14 @@ Meat hook: Meat Packing Plant, grab a thug and take him to the wall hooks or the
      Freeze on / off .............. Y                          F
      One frame forward (frozen) ... tap D-pad right            tap . (period)
      Play while held (frozen) ..... hold D-pad right           hold . (period)
+     Save interrogation camera .... X                          Enter
+     Remove saved camera .......... hold Back 1 s              hold Delete 1 s
    (*) L3 + R3 = click both sticks in at the same time.
+   YOUR OWN INTERROGATION CAMERAS (0.4.0): during an interrogation, start photo mode, put the camera where you like it
+   and press X (keyboard: Enter). From then on that interrogation always uses your angle (saved in
+   scripts\Extended Cut\ExtendedCut_cameras.ini - yours win over Extended Cut's own). Hold Back (Delete) 1 s during
+   the interrogation to remove it. Extended menu -> Restored content: "Custom interrogation cameras" Off = the game's
+   own cameras.
    Freeze off = the game runs at normal speed and you keep the free camera.
    "One frame forward": each tap moves the game on by one frame, to catch the exact moment. Holding it for more
    than 0.4 s plays the game at normal speed (with sound) until you let go - then it is frozen again.
@@ -203,6 +214,8 @@ Meat hook: Meat Packing Plant, grab a thug and take him to the wall hooks or the
       5. SMT: OFF   (a 2005 game uses one or two cores)
       6. CPU max frequency: 2000 MHz. Still a steady 60 fps? Try 1600 MHz. Frame rate drops? Go back one step.
    Check with the Performance Overlay (level 4): fps should stay at 60 in a big firefight.
+   Extended menu -> HUD & Display -> "Frame cap" (0.4.0) does the same as Steam's limit, also on Windows and in
+   Desktop Mode: 60 / 50 / 40 / 30. "Bodies kept" (same tab) sets how many dead bodies stay on screen.
    Note: Steam screenshots do not show the overlay - take a phone photo if you want to send it.
 
 5e. Files and logs
@@ -217,10 +230,10 @@ Dresses the Punisher in your own outfits: a costume for the whole game or per mi
 and on the in-game skull icons. NO costume art comes with it - you bring your own pictures. Its folder has a full
 guide (README.txt in the launcher folder); this is the short version.
 
-6a. What you need
-   Python 3 with Pillow and numpy.
+6a. What you need (Costume Launcher 2.0)
+     Windows: nothing - double-click "Costume Launcher.exe" (Python is built in). The .bat / launcher.py way with your
+              own Python 3 + Pillow + numpy still works.
      Steam Deck: nothing to install - "Start Costume Launcher.sh" adds numpy the first time by itself.
-     Windows: python.org (tick "Add python.exe to PATH"), then once in a command prompt:  py -m pip install pillow numpy
 
 6b. Where things go - keep these three apart
    Launcher folder    anywhere, e.g. /home/deck/Games/The Punisher (PC) - Costume Launcher
@@ -255,7 +268,7 @@ guide (README.txt in the launcher folder); this is the short version.
 6d. First start
    Steam Deck: in Desktop Mode, double-click "Start Costume Launcher.sh" (or right-click -> Run In Konsole).
    Do the first setup in Desktop Mode - Gaming Mode cannot show the folder pickers.
-   Windows: double-click launcher.py (or  py launcher.py  in the launcher folder).
+   Windows: double-click "Costume Launcher.exe".
    1. Pick the GAME folder (the one with pun.exe) - asked once.
    2. "Library folder..." (top right) -> pick your Costume Library. After adding files: "Rescan library".
 
@@ -271,7 +284,8 @@ guide (README.txt in the launcher folder); this is the short version.
 6f. Gaming Mode
    With the launcher line from 5b, pressing Play in Steam shows the launcher first: PLAY (Start button) applies any
    changes and starts the game; "Quit" does not start it. Pad: D-pad / left stick move, A select, B back,
-   LB / RB tabs, Start = Play. Steam + X opens the keyboard.
+   LB / RB tabs, Start = Play. To type a name use the Keyboard button next to the name box (LB / RB move the
+   text cursor; tap the name to place it, drag to highlight). Steam + X does not reach the launcher in Gaming Mode.
 
 6g. Together with Extended Cut
    Install / Apply in any order. After you replace a level file by hand (a test file), press Apply once more so

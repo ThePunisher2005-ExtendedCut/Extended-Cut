@@ -1,11 +1,33 @@
-THE PUNISHER (2005, PC) - COSTUME LAUNCHER  v1.0  -  HOW TO USE IT
+THE PUNISHER (2005, PC) - COSTUME LAUNCHER  2.0  -  HOW TO USE IT
 ======================================================================
 The Costume Launcher dresses the Punisher in your own outfits: pick a costume for the whole game or for each
 mission, put your own skull on the shirt and on the in-game skull icons, then press Apply (or PLAY).
 It only changes the level files of missions you changed, and it never touches the prison and jungle levels
 (their outfits stay as the game made them).
 
-IN-GAME COSTUMES (with The Punisher: Extended Cut 0.3.0 or newer)
+NEW IN 2.0 (goes with The Punisher: Extended Cut 0.4.0)
+  - Windows: Costume Launcher.exe - no Python to install.
+  - Simpler Costumes tab; a Setup check panel (top bar) lists what is still missing.
+  - An update notice when a newer Extended Cut or launcher is out (nothing shows when all is current).
+  - Kit builder: Coat length per kit (Retail / Jacket / 2004 Beta - needs Extended Cut 0.4.0).
+  - Saves the game's own outfits as parts; optional HD gib sprites; every controller works in Gaming Mode.
+  - Kits are shared with the in-game Costume tab (also kits you named in the game).
+  Updating from 1.0: replace the program files - your Costume Library and kits stay (a safety copy of your kits is
+  made in <library>/_backup the first time 2.0 starts).
+
+NEW IN 1.2 - THE GAME READS YOUR LIBRARY (The Punisher: Extended Cut 0.3.5 or newer)
+  The Extended Cut's Costume tab reads your Costume Library itself: kits, Mix parts, skulls. Nothing to send and
+  no Apply - the Costumes tab shows a "Shared with the game" box instead of the Send buttons:
+  - the library the game uses, how many kits and part styles it holds, the game's picture cache (Clear game cache);
+  - kits you saved in the game ("Save as new kit") - they are in the group "Made in game". Pick one under Kit and
+    use Rename... / Move to group... to sort it (the game follows the new name);
+  - kits that use a part or skull that is missing from the library (the game uses its own picture there).
+  Changes show in the game after "Reload costume files" (Extended menu -> Costume tab).
+  The launcher also makes the worn in-game skulls for every skull in Skulls (Skulls\_worn - the game shows them
+  over enemies and on the hotspots); this needs the Default HD in-game skull in the library (templates mod).
+  Apply / level files still work for players without the Extended Cut ("Level files (the old way)").
+
+IN-GAME COSTUMES (Extended Cut 0.3.0 - 0.3.4: the Send buttons)
   Besides Apply (which writes your costumes into the level files), the launcher can send your costumes to the
   Extended Cut's in-game picker: Extended menu -> Costume tab -> Costume. He changes at once, even mid-level.
   - 'Send changes to the game': only the kits, costumes and mixes you added or changed since the last send (and
@@ -43,12 +65,17 @@ Contents
         Steam Deck:  /home/deck/Games/The Punisher (PC) - Costume Launcher
         Windows:     C:\Games\The Punisher (PC) - Costume Launcher
  2. Download the Costume Launcher templates mod from Nexus Mods (shirt backgrounds + outfit pieces) and unpack it
-    into the launcher folder's "Costume Library" folder (create it if it is not there).
+    anywhere (e.g. Downloads). After step 3: tab "Parts & Skulls" -> "Add a whole folder (download / templates)..."
+    -> open the unpacked folder -> "Use this folder". The launcher copies everything to the right place.
+    (Or unpack it straight into the launcher folder's "Costume Library" folder.)
  3. Start the launcher (see 4): Steam Deck - "Start Costume Launcher.sh"; Windows - "Costume Launcher.exe"
     (nothing to install) or "Start Costume Launcher (Windows).bat" (needs Python, see 1). Pick the GAME folder
     (the one with pun.exe) when it asks. The launcher uses the
     "Costume Library" folder inside its own folder by itself - nothing else to pick.
  4. Tab "Parts & Skulls" -> "Add a skull..." -> your skull picture (PNG, transparent background).
+    Not sure what is still missing? Top bar -> "Setup check" (1.6.3): it lists game folder, Extended Cut, library,
+    shirt backgrounds, skulls, parts and kits, with a button to fix each one. It opens by itself at start while
+    something needed (library, shirt backgrounds, a skull) is missing - untick its box to stop that.
  5. On the right (Kit builder): pick the skull, a shirt background and the parts you want -> "Save kit...".
  6. Put it into the game - one of two ways:
     a) With The Punisher: Extended Cut 0.3.0 or newer (easiest): "Send changes to the game" (Costumes tab).
@@ -203,7 +230,9 @@ If Windows says "Windows protected your PC": click "More info" -> "Run anyway" (
 5. THE COSTUMES TAB
 ---------------------------------------------------------------------------------------------------------------
 - Kit: pick a kit, then "Use it for the whole game". "Also use its in-game skulls" puts the kit's skull on the
-  in-game skull icons too.
+  in-game skull icons too. Under the kit: where it came from (saved in the game?), its skull and parts.
+  Rename... / Move to group... rename the kit or move it into another group (missions and the game follow).
+- Shared with the game (Extended Cut 0.3.5+): see "New in 1.2" at the top.
 - Per-level choices >: one costume per mission, plus two special rows:
     Base layer (under every costume)  textures a costume does not bring come from here instead of the game's
                                       low-resolution originals (e.g. a set of upscaled default textures)
@@ -224,7 +253,11 @@ If Windows says "Windows protected your PC": click "More info" -> "Run anyway" (
 6. THE PARTS & SKULLS TAB (KIT BUILDER)
 ---------------------------------------------------------------------------------------------------------------
 Left: your library (Parts, Skulls, Shirt Backgrounds, Kits). Add / rename / remove from here:
-    "Add a picture to the selected part...", "New part folder...", "Add a skull...", "Add a shirt background...".
+    "Add a picture to the selected part...", "New part folder...", "Add a skull...", "Add a shirt background...",
+    "Add a whole folder (download / templates)..." (1.6.2) - pick a downloaded folder and it is COPIED into the
+    right places: a Costume Library (Parts / Skulls / Shirt Backgrounds / Kits inside), part folders whose name ends
+    in their code ("Sleeves (t08)"), or a complete costume folder (T-shirt / Trench inside). Files already in your
+    library are never replaced. The file picker opens where you picked last time.
     Remove moves things into a _removed folder - nothing is deleted.
 Right: the Kit builder.
     1. Skull (from Skulls in your library)
@@ -232,6 +265,9 @@ Right: the Kit builder.
     3. Parts - pick a style per part; EMPTY = keep what is underneath (your base layer, else the game's own).
        The rows are grouped: TRENCH COAT, BOTH OUTFITS, T-SHIRT ONLY; the face pieces (hair, eyelashes, teeth)
        sit folded under "Misc" - you normally leave them empty.
+       Coat length (under the coat parts, v1.6): Retail, Jacket or 2004 Beta (long).
+       Default = the "Coat length" row in the game's Extended menu (Costume tab). Needs the Extended Cut plugin
+       1.157 or newer; the game uses it when you wear the kit.
     4. "Adjust the skull fit >" - size and position of the skull on the shirt, and the Fabric amount
        (how much of the shirt's folds show through the print). Reset = back to the standard fit.
          Straighten teeth: 1.00 = the bend of the shirt is cancelled (measured on both outfits - the T-shirt and
@@ -296,7 +332,11 @@ C. IF SOMETHING IS WRONG
    - The Extended Cut mod needs the same WINEDLLOVERRIDES part; this line already has it, do not add it twice.
 
 Controller: D-pad / left stick move, A press / open, B back, X reset box, Y preview, LB / RB tabs, LT / RT page,
-Start = Play, View = help. Steam + X opens Steam's keyboard as usual.
+Start = Play, View = help.
+Typing a name: press the Keyboard button next to the name box (the launcher's own keyboard). D-pad + A type,
+B delete, Y space, X shift, hold L2 capitals, LB / RB move the text cursor, Start done. Touch / trackpad / mouse:
+tap the name to place the cursor, drag or double-tap to highlight a part, then Delete or type over it.
+"Highlight word" and "Clear all" buttons too. (Steam + X does not reach the launcher in Gaming Mode.)
 
 
 ---------------------------------------------------------------------------------------------------------------

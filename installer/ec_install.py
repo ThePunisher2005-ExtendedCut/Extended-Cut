@@ -12,6 +12,7 @@
   pictures mini.vpp: Xbox / Steam Deck stick pictures, rebuilt M16 launcher + target icons, 2004 lifebar and the
            early development HUD (our recreation)
   blowtorch  the cut blowtorch interrogation in Chop Shop 1 (built from your own Chop1.vpp)
+  timessquare  the cut Crack House cutscene line "Times Square's like Disneyland." (built from your own nycracka.vpp)
   hooks      the meat-hook quick kill in the Meat Packing Plant (built from your own Meat1.vpp, zoo1.vpp and
              Mansion3.vpp); 0.3: + the drip / pool effects for the zoo1 tiki torch kill (zoo1.vpp)
   blackcolt  mini.vpp: the Punisher's own Colt .45 in black (enemies keep the normal Colt), made from your own
@@ -20,6 +21,11 @@
            own game files
   outfits  mini.vpp: both Punisher outfits (trench coat + T-shirt) copied from your own level files, for the outfit
            switch: Extended menu -> Costume -> Outfit
+  gorefx   mini.vpp: the gun interrogation blood pool and the bigger head gib piece (0.4.0; made from your own
+           Mansion3.vpp / Meat1.vpp / mini.vpp)
+  prison   (test builds only, not in 0.4.0) prison2.vpp + prison3.vpp: the prison officer's hair (the game ships it only in prison1.vpp - a wrong piece
+           floated at his head) and, in prison3, the noose mouth drip (the jail cell door's own drip effect); built
+           from your own prison1 / prison2 files
   stumps   mini.vpp: the restored gib stumps + variants for Gore -> "Gib stumps" (built from your own stump models;
            the game's own stumps stay untouched)
 
@@ -40,7 +46,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
 PKG = os.path.join(HERE, 'package')             # release files sit here (built by make_release.py)
 sys.path.insert(0, HERE)
-VERSION = '0.3.7'
+VERSION = '0.4.0'
 
 
 def sha1(path):
@@ -274,9 +280,18 @@ def part_tables(game, st, dry):
     if kind == 'retail':
         return ['tables: your tables.vpp is the original retail one - NOT installed (nothing changed). ' + GORE_HELP]
     if kind == 'gore_uk':
-        return ['tables: your tables.vpp is from the UK gore patch - not supported yet (nothing changed).']
+        return ['tables: your tables.vpp is from the UK gore patch - not supported yet (nothing changed). The tiki '
+                'torch and meat hook kills stay OFF until the Gore Patch 3.7 (US) tables.vpp is in.']
     failed, rep = tblpatch.apply(tv, patch, None, dry=True)
     out = ['tables: ' + r for r in rep]
+    # 0.3.7 (a player, Nov 26: "the tiki and meat hook kills don't work, the blowtorch does"): reinstalling the Gore
+    # Patch puts ITS tables.vpp back over ours - the level edits (blowtorch, hooks) stay, the kills that live in the
+    # tables (tiki torch, meat hook) are gone. Say so in plain words; the install below patches them again.
+    e0 = st.d['files'].get(os.path.relpath(tv, game), {})
+    if kind == 'gore_us' and e0.get('installed_sha1'):
+        out.insert(0, "tables: NOTE - the Gore Patch's own"
+                      ' tables.vpp is back (the Gore Patch was installed again after '
+                      'Extended Cut). Until Extended Cut patches it again the tiki torch and meat hook kills are OFF.')
     # 0.1.4: an update. The tables.vpp an older Extended Cut patched does not take the new patch on top - if the file
     # is still exactly what we installed, build the new version from the saved original instead.
     e = st.d['files'].get(os.path.relpath(tv, game), {})
@@ -294,6 +309,9 @@ def part_tables(game, st, dry):
     if failed:
         out.append('tables: %d changes do not fit this tables.vpp - NOT installed (nothing changed). Send this report.'
                    % failed)
+        out.append('tables: without them the tiki torch and meat hook kills are OFF (the blowtorch still works). Your '
+                   'tables.vpp is not the Gore Patch 3.7 (US) one - another mod or a changed game copy? Put the Gore '
+                   'Patch 3.7 (US) tables.vpp back, then run Install again.')
         return out
     if all(r.endswith('already patched') or 'already there' in r for r in rep):
         return out[:0] + ['tables: already installed']
@@ -346,6 +364,32 @@ def part_blowtorch(game, st, dry):
     os.replace(tmp, cv)
     installed(cv, st, game)
     return ['blowtorch: Chop1.vpp now has the blowtorch interrogation (original saved as Chop1.vpp.ec_original)']
+
+
+def part_timessquare(game, st, dry):
+    """0.3.8: the cut Crack House cutscene line "Times Square's like Disneyland." (built from the player's own nycracka.vpp;
+    the recording is already in the game's voice.vpp)"""
+    import ec_levels
+    vp = find(game, 'dvd_pc/data/shipping/nycrack/nycracka.vpp')
+    if vp is None:
+        return ['timessquare: dvd_pc/data/shipping/nycrack/nycracka.vpp not found']
+    state = ec_levels.timessquare_state(vp)
+    if state == 'installed':
+        return ['timessquare: already installed']
+    if state != 'ready':
+        return ['timessquare: ' + state + ' - NOT installed (nothing changed)']
+    try:
+        data = ec_levels.build_timessquare(vp)
+    except Exception as ex:
+        return ['timessquare: could not be built (%s) - NOT installed (nothing changed)' % ex]
+    if dry:
+        return ["timessquare: nycracka.vpp would get the cut line \"Times Square's like Disneyland.\""]
+    backup(vp, st, game)
+    tmp = vp + '.ec_tmp'
+    open(tmp, 'wb').write(data)
+    os.replace(tmp, vp)
+    installed(vp, st, game)
+    return ["timessquare: nycracka.vpp now plays \"Times Square's like Disneyland.\" (original saved as nycracka.vpp.ec_original)"]
 
 
 def part_hooks(game, st, dry):
@@ -621,9 +665,77 @@ def part_outfits(game, st, dry):
     return ['outfits: mini.vpp now has both outfits (from your %s; Extended menu -> Costume -> Outfit)' % src]
 
 
+def part_gorefx(game, st, dry):
+    """0.4.0: gore effect files ADDED to the player's own mini.vpp - the gun interrogation blood pool (Gore -> Gun
+    interrogation pool) and the bigger head gib piece, made from his own files (see ec_gorefx.py)"""
+    import ec_gorefx
+    vp = find(game, 'dvd_pc/data/mini.vpp')
+    if vp is None:
+        return ['gorefx: dvd_pc/data/mini.vpp not found']
+    state = ec_gorefx.state(vp)
+    if state == 'installed':
+        return ['gorefx: already installed']
+    if state != 'ready':
+        return ['gorefx: ' + state + ' - NOT installed (nothing changed)']
+    if dry:
+        return ['gorefx: mini.vpp would get the gun interrogation blood pool and the bigger head gib piece (from your own files)']
+    try:
+        data = ec_gorefx.build(vp, game)
+    except Exception as ex:
+        return ['gorefx: could not be built (%s) - NOT installed (nothing changed)' % ex]
+    backup(vp, st, game)
+    tmp = vp + '.ec_tmp'
+    open(tmp, 'wb').write(data)
+    os.replace(tmp, vp)
+    installed(vp, st, game)
+    return ['gorefx: mini.vpp now has the gun interrogation blood pool and the bigger head gib piece']
+
+
+def part_prison(game, st, dry):
+    """Dec 2026: prison2 / prison3 - the officer's hair (retail packaging bug) + prison3's noose mouth drip (ec_prison.py)"""
+    import ec_prison
+    p1 = find(game, 'dvd_pc/data/shipping/prison/prison1.vpp')
+    p2 = find(game, 'dvd_pc/data/shipping/prison/prison2.vpp')
+    p3 = find(game, 'dvd_pc/data/shipping/prison/prison3.vpp')
+    if p1 is None or p2 is None or p3 is None:
+        return ['prison: prison1 / prison2 / prison3.vpp not all found - NOT installed (nothing changed)']
+    out = []
+    for which, path in ((2, p2), (3, p3)):
+        what = 'officer hair' + (' + noose drip' if which == 3 else '')
+        state = ec_prison.state(path, which)
+        if state == 'installed':
+            out.append('prison: prison%d.vpp already has the %s' % (which, what)); continue
+        if state != 'ready':
+            out.append('prison: ' + state + ' - NOT installed (nothing changed)'); continue
+        src1 = p1 + '.ec_original' if os.path.exists(p1 + '.ec_original') else p1
+        src2 = p2 + '.ec_original' if os.path.exists(p2 + '.ec_original') else p2
+        try:
+            data = ec_prison.build(path, which, src1, src2)
+        except ValueError as ex:
+            out.append('prison: prison%d.vpp could not be built (%s) - NOT installed (nothing changed)' % (which, ex)); continue
+        if data is None:
+            out.append('prison: prison%d.vpp already has the %s' % (which, what)); continue
+        if dry:
+            out.append('prison: prison%d.vpp would get the %s' % (which, what)); continue
+        backup(path, st, game)
+        tmp = path + '.ec_tmp'
+        open(tmp, 'wb').write(data)
+        os.replace(tmp, path)
+        installed(path, st, game)
+        out.append('prison: prison%d.vpp now has the %s (original saved as prison%d.vpp.ec_original)' % (which, what, which))
+    return out
+
+
 PARTS = {'plugin': part_plugin, 'laa': part_laa, 'tables': part_tables, 'font': part_font, 'pictures': part_pictures,
-         'blowtorch': part_blowtorch, 'hooks': part_hooks, 'stumps': part_stumps, 'blackcolt': part_blackcolt,
-         'menuart': part_menuart, 'outfits': part_outfits}
+         'blowtorch': part_blowtorch, 'timessquare': part_timessquare, 'hooks': part_hooks, 'stumps': part_stumps, 'blackcolt': part_blackcolt,
+         'menuart': part_menuart, 'gorefx': part_gorefx, 'outfits': part_outfits}
+# 0.4.0: 'prison' (officer hair / noose drip) is not in this release - the author has not picked hair fix vs no-hair tables;
+# the noose drip was dropped (plugin 1.144). part_prison stays for test builds.
+PART_NAMES = {'plugin': 'the Extended Cut plugin', 'laa': 'more memory for pun.exe (4 GB patch)', 'tables': 'game tables (kills, gore)',
+              'font': 'controller button font', 'pictures': 'stick pictures and icons', 'blowtorch': 'cut blowtorch interrogation',
+              'timessquare': 'cut Crack House line', 'hooks': 'meat hook kills', 'stumps': 'gore stumps',
+              'blackcolt': 'black Colt', 'menuart': 'Extended menu art', 'gorefx': 'gore effects (blood pool, head piece)', 'outfits': 'outfit switch (slow - please wait)',
+              'prison': 'prison level fixes'}
 
 
 def uninstall(game):
@@ -671,12 +783,35 @@ def _main(argv):
         print('\n'.join(out + ['Nothing was changed: Extended Cut needs the US pun.exe without copy protection.']))
         return 1
     st = State(game)
-    for p in parts:
-        out += PARTS[p](game, st, dry=cmd == 'check')
+    # 0.3.8 (Reddit tester closed the window during the slow last part - nothing showed until ALL parts were done):
+    # say it is working, print each part as it finishes, end with one clear banner.
+    print('\n'.join(out), flush=True)
+    print('\nPlease wait - %s %d parts. Some take a minute or two (outfits). Do NOT close this window.\n'
+          % ('checking' if cmd == 'check' else 'installing', len(parts)), flush=True)
+    done = same = skipped = 0
+    for i, p in enumerate(parts, 1):
+        print('Step %d of %d: %s ...' % (i, len(parts), PART_NAMES.get(p, p)), flush=True)
+        for line in PARTS[p](game, st, dry=cmd == 'check'):
+            print('    ' + line, flush=True)
+            low = line.lower()
+            if any(w in low for w in ('not installed', 'not found', 'skipped', 'could not', 'left alone', 'failed')):
+                skipped += 1
+            elif 'already' in low or 'up to date' in low:
+                same += 1
+            else:
+                done += 1
     if cmd == 'install':
         st.d['version'] = VERSION
         st.save()
-    print('\n'.join(out))
+    print('\n' + '=' * 60)
+    if cmd == 'check':
+        print('CHECK COMPLETE - nothing was changed. %d would change, %d already up to date, %d skipped.' % (done, same, skipped))
+    else:
+        print('INSTALL COMPLETE - %d installed / updated, %d already up to date, %d skipped.' % (done, same, skipped))
+        if skipped:
+            print('Skipped lines say why (look above). Everything else works without them.')
+        print('Start the game - the Extended menu is on the pause screen (Start, then Y) or F2.')
+    print('=' * 60, flush=True)
     return 0
 
 

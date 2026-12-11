@@ -15,7 +15,8 @@ Exit codes (for launch.sh): 0 = start the game, 2 = do not start it.
 import os, sys, re, json, queue, threading, subprocess, shutil, time, traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
-VERSION = "1.0"   # Nov 21 2026: first public release (was 0.9.28)
+VERSION = "2.0"   # Dec 11 2026: public release 2.0 (= 1.6.4, renumbered; user). Before: Dec 7 2026: no "You have the latest" bar - the update bar shows only when there is an update (user). Before: Dec 7 2026: Setup check panel (top bar; opens by itself at start only when shirt backgrounds / skulls / library are missing). Before: Dec 7 2026: new install always gets <launcher>/Costume Library (made if missing); file picker remembers the last folder; "Add a whole folder" button (user: people get confused setting up). Before: Dec 7 2026: Coat length only Retail / Jacket / 2004 Beta (user). Before: Dec 6 2026: Kit builder "Coat length" (kit json coat_length, plugin v1.157+). Before: Dec 1 2026: Parts tab "Save the game's own outfits" (T-shirt, coat, prison, jungle -> <library>/Game outfits). Before: Nov 28 2026: "HD gib sprites" checkbox (64x64 bld.vbm / brain.vbm via mini.vpp, undo like every texture). Before: Nov 26 2026: every connected controller is read (docked Steam Controller). Before: Nov 24 2026: "Shared with the game" (plugin v1.58+ reads the library), kit Rename / Move, worn skulls
+                    # for the game (1.0.1 Nov 22: keyboard text cursor; 1.0 = first public release, Nov 21)
 SETTINGS = os.path.join(HERE, "launcher_settings.json")
 LOG_FILE = os.path.join(HERE, "launcher.log")
 DEFAULT_GAME = os.path.expanduser("~/Games/The Punisher (PC)")
@@ -64,6 +65,43 @@ def log(text=""):
     except Exception:
         pass
 cm.say = log                                  # the manager prints through say() - now it lands in the window
+
+# v1.5 (Dec 1 2026): update notice. On start (once, in the background) the launcher asks GitHub for the newest Extended Cut
+# release and compares it with the installed Extended Cut (<game>/scripts/ExtendedCut_install_state.json "version", written
+# by the installer) and with this launcher (its zip on the same release: "... Costume Launcher <ver>.zip"). A bar shows ONLY
+# when there is something to say: an update, or "you have the latest" (that one closes itself). No internet / GitHub
+# not reachable / nothing installed = no bar. Nothing is downloaded; "Get it" opens the release page.
+# launcher_settings.json "update_check": false switches it off.
+RELEASES_API = "https://api.github.com/repos/ThePunisher2005-ExtendedCut/Extended-Cut/releases?per_page=10"
+
+
+def ver_tuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", str(v))[:4])
+
+
+def installed_ec_version(game_dir):
+    for rel in (("scripts", "ExtendedCut_install_state.json"), ("scripts", "Extended Cut", "install_state.json")):
+        try:
+            return json.load(open(os.path.join(game_dir, *rel), encoding="utf-8")).get("version") or None
+        except Exception:
+            pass
+    return None
+
+
+def latest_release():
+    """{"ec": "0.3.8", "launcher": "1.5" or None, "url": release page} - None when GitHub cannot be reached"""
+    import urllib.request
+    req = urllib.request.Request(RELEASES_API, headers={"User-Agent": "PunisherCostumeLauncher", "Accept": "application/vnd.github+json"})
+    rels = json.load(urllib.request.urlopen(req, timeout=8))
+    for r in rels:
+        if r.get("draft"): continue
+        lv = None
+        for a in r.get("assets") or []:
+            m = re.search(r"costume[ _.-]*launcher[ _.-]*v?(\d+(?:\.\d+)+)", a.get("name", ""), re.I)
+            if m: lv = m.group(1); break
+        return {"ec": (r.get("tag_name") or "").lstrip("vV"), "launcher": lv, "url": r.get("html_url")}
+    return None
+
 
 def load_settings():
     try: return json.load(open(SETTINGS))
@@ -222,33 +260,90 @@ PAD_A_LAST = [0.0]        # time of the last A from the controller (Steam's Desk
 
 class Keyboard(Overlay):
     """Typing with the controller, a trackpad, touch or a mouse - the same in Gaming Mode, Big Picture and Desktop.
-    A = press the key, B = delete, Y = space, X = shift, Start = done. A real keyboard keeps working too."""
+    A = press the key, B = delete, Y = space, X = shift, Start = done, LB / RB = move the text cursor.
+    v1.1: the name is a real text box - tap / click to place the cursor, drag or double-tap to highlight; typing and
+    Delete work at the cursor / on the highlight. The D-pad moves over the keys itself (the text box keeps the focus,
+    so its cursor stays visible). A real keyboard keeps working too."""
     ROWS = ["1234567890", "qwertyuiop", "asdfghjkl'", "zxcvbnm-_.", ]
     def __init__(self, root, entry):
-        super().__init__(root); self.entry = entry; self.shift = False
+        super().__init__(root); self.entry = entry; self.shift = False; self.held = False
         self.prev_grab = root.grab_current()
         self.title("Type a name")
         self.var = tk.StringVar(value=entry.get())
-        ttk.Label(self, textvariable=self.var, font=("TkDefaultFont", 15, "bold"), padding=(16, 6), width=34, anchor="w",
-                  style="Focus.TLabel").pack(fill="x")
+        self.box = tk.Entry(self, textvariable=self.var, font=("TkDefaultFont", 15, "bold"), width=34, exportselection=False,
+                            background=PAL["panel"], foreground=PAL["fg"], insertbackground=PAL["fg"], insertwidth=3,
+                            selectbackground=PAL["sel"], selectforeground="#ffffff", relief="flat", highlightthickness=2,
+                            highlightbackground=PAL["accent"], highlightcolor=PAL["accent"])
+        self.box.pack(fill="x", padx=14, pady=(6, 4), ipady=4)
         g = ttk.Frame(self, padding=(12, 4, 12, 4)); g.pack()
-        self.keys = []
+        self.keys = []; self.grid_ = []
+        def key(text, cmd, r, c, span=1, **kw):
+            holder = []
+            b = ttk.Button(g, text=text, takefocus=0, command=lambda: self.press_widget(holder[0], cmd), **kw); holder.append(b)
+            b.grid(row=r, column=c, columnspan=span, sticky="ew", padx=2, pady=2 if r < len(self.ROWS) else (6, 2))
+            self.grid_.append((r, c + span / 2.0, b)); return b
         for r, row in enumerate(self.ROWS):
             for c, ch in enumerate(row):
-                b = ttk.Button(g, text=ch, width=3, command=lambda ch=ch: self.type(ch)); b.grid(row=r, column=c, padx=2, pady=2)
-                self.keys.append((b, ch))
+                b = key(ch, lambda ch=ch: self.type(ch), r, c, width=3); self.keys.append((b, ch))
         r = len(self.ROWS)
-        self.shift_b = ttk.Button(g, text="Shift  (X)", command=self.toggle_shift); self.shift_b.grid(row=r, column=0, columnspan=2, sticky="ew", padx=2, pady=(6, 2))
-        ttk.Button(g, text="Space  (Y)", command=lambda: self.type(" ")).grid(row=r, column=2, columnspan=4, sticky="ew", padx=2, pady=(6, 2))
-        ttk.Button(g, text="Delete  (B)", command=self.delete).grid(row=r, column=6, columnspan=2, sticky="ew", padx=2, pady=(6, 2))
-        ttk.Button(g, text="Done  (Start)", style="Accent.TButton", command=self.done).grid(row=r, column=8, columnspan=2, sticky="ew", padx=2, pady=(6, 2))
-        ttk.Label(self, text="D-pad / stick: move   A: type   hold L2: capitals   B: delete   Y: space   X: shift   Start: done   (or click / tap)",
-                  style="Dim.TLabel", padding=(14, 0, 14, 10)).pack(anchor="w")
-        self.auto_caps()
+        self.shift_b = key("Shift  (X)", self.toggle_shift, r, 0, 2)
+        key("Space  (Y)", lambda: self.type(" "), r, 2, 4)
+        key("Delete  (B)", self.delete, r, 6, 2)
+        self.done_b = key("Done  (Start)", self.done, r, 8, 2, style="Accent.TButton")
+        r += 1
+        key("<  (LB)", lambda: self.move(-1), r, 0, 2)
+        key(">  (RB)", lambda: self.move(1), r, 2, 2)
+        key("Highlight word", self.select_word, r, 4, 3)
+        key("Clear all", self.clear, r, 7, 3)
+        ttk.Label(self, text="D-pad: move   A: type   B: delete   Y: space   X: shift   hold L2: capitals   LB / RB: move the cursor   Start: done\n"
+                  "Touch / trackpad / mouse: tap the name to place the cursor, drag or double-tap to highlight, then Delete or type over it",
+                  style="Dim.TLabel", padding=(14, 0, 14, 10), justify="left").pack(anchor="w")
+        def enter(e):                            # Enter = Done (not Steam's copy of the controller's A)
+            if time.time() - PAD_A_LAST[0] >= 0.3: self.done()
+            return "break"
+        self.box.bind("<Return>", enter); self.box.bind("<KP_Enter>", enter)
+        self.box.bind("<Escape>", lambda e: (self.close(), "break")[1])
+        self.box.bind("<KeyRelease>", lambda e: self.auto_caps(), add="+")
+        self.box.bind("<ButtonRelease-1>", lambda e: self.auto_caps(), add="+")
+        self.cur = None
         self.place(relx=0.5, rely=0.62, anchor="center"); self.lift()
-        self.grab_set(); self.keys[10][0].focus_set()
-    def auto_caps(self):                         # a capital at the start and after a space
-        t = self.var.get(); want = (not t) or t.endswith(" ")
+        self.grab_set(); self.box.focus_set(); self.box.icursor("end")
+        self.auto_caps(); self.light(self.keys[10][0])
+    # ---- the key under the controller (shown in the accent colour; the text box keeps the real focus)
+    def light(self, b):
+        if self.cur is not None:
+            try:
+                if self.cur is self.done_b: self.cur.configure(text="Done  (Start)")
+                else: self.cur.configure(style="TButton")
+            except tk.TclError: pass
+        self.cur = b
+        if b is self.done_b: b.configure(text=">  Done  (Start)  <")     # Done is always blue - mark it instead
+        else: b.configure(style="Accent.TButton")
+    def nav(self, d):
+        r0, x0 = next((r, x) for r, x, b in self.grid_ if b is self.cur)
+        if d in ("left", "right"):
+            row = [b for x, b in sorted(((x, b) for r, x, b in self.grid_ if r == r0), key=lambda t: t[0])]
+            self.light(row[(row.index(self.cur) + (1 if d == "right" else -1)) % len(row)])
+        else:
+            rows = sorted(set(r for r, x, b in self.grid_)); r1 = rows[(rows.index(r0) + (1 if d == "down" else -1)) % len(rows)]
+            self.light(min(((abs(x - x0), b) for r, x, b in self.grid_ if r == r1), key=lambda t: t[0])[1])
+    def press(self):
+        if self.cur is not None: self.cur.invoke()
+    def press_widget(self, b, cmd):
+        self.light(b); cmd()
+        try: self.box.focus_set()
+        except tk.TclError: pass
+    # ---- editing at the cursor / on the highlight
+    def _see(self):                              # scroll a long name so the cursor stays in view (Tk's own helper)
+        try: self.box.tk.call("::tk::EntrySeeInsert", self.box._w)
+        except tk.TclError: pass
+    def _cut_sel(self):
+        if self.box.selection_present():
+            i = self.box.index("sel.first"); self.box.delete("sel.first", "sel.last"); self.box.icursor(i); return True
+        return False
+    def auto_caps(self):                         # a capital at the start and after a space (looks left of the cursor)
+        if self.held: return
+        t = self.var.get()[:self.box.index("insert")]; want = (not t) or t.endswith(" ")
         if want != self.shift: self.toggle_shift()
     def hold_caps(self, on):
         """L2 held = capitals while held (like Steam's keyboard); released = back to the automatic capitals"""
@@ -259,10 +354,34 @@ class Keyboard(Overlay):
         self.shift = not self.shift
         for b, ch in self.keys: b.configure(text=ch.upper() if self.shift else ch)
     def type(self, ch):
-        self.var.set(self.var.get() + (ch.upper() if self.shift else ch))
-        if not getattr(self, "held", False): self.auto_caps()
+        self._cut_sel(); self.box.insert("insert", ch.upper() if self.shift else ch); self._see()
+        self.auto_caps()
     def delete(self):
-        self.var.set(self.var.get()[:-1]); self.auto_caps()
+        if not self._cut_sel():
+            i = self.box.index("insert")
+            if i > 0: self.box.delete(i - 1)
+        self._see(); self.auto_caps()
+    def move(self, step):
+        if self.box.selection_present():               # a highlight: jump to its edge
+            i = self.box.index("sel.first" if step < 0 else "sel.last"); self.box.selection_clear()
+        else:
+            i = max(0, min(len(self.var.get()), self.box.index("insert") + step))
+        self.box.icursor(i); self._see(); self.auto_caps()
+    def select_word(self):
+        t = self.var.get(); i = self.box.index("insert")
+        if not t: return
+        a = i
+        while a > 0 and t[a - 1] != " ": a -= 1
+        z = i
+        while z < len(t) and t[z] != " ": z += 1
+        if a == z and i > 0:                            # cursor right after a space: take the word before it
+            z = i - 1
+            while z > 0 and t[z - 1] == " ": z -= 1
+            a = z
+            while a > 0 and t[a - 1] != " ": a -= 1
+        self.box.selection_range(a, z); self.box.icursor(z)
+    def clear(self):
+        self.var.set(""); self.box.icursor(0); self.auto_caps()
     def done(self):
         e = self.entry
         try: e.delete(0, "end"); e.insert(0, self.var.get())
@@ -285,6 +404,12 @@ def open_osk(entry):
 FACE_TEXTURES = {2, 10, 11, 12, 13}     # v0.9.12: teeth, hair cap, eyelashes, hair, hairline (user's marker test, Nov 18)
 
 OUTFIT_GROUPS = (("c", "Trench coat"), ("b", "Both outfits"), ("t", "T-shirt only"))   # v0.9.16: order of the part groups
+# v1.6: kit "coat_length" = index - 1 (plugin v1.157+: 0 Retail, 1 Mid-thigh, 2 Jacket, 3 Short jacket, 4 2004 Beta)
+COAT_LENGTHS = ["Default", "Retail", "Jacket", "2004 Beta (long)"]
+COAT_VALUES = [-1, 0, 3, 4]          # v1.6.1 (user, Dec 7): Mid-thigh (1) / old Jacket (2) dropped -> read as Jacket (3)
+def coat_name(v):
+    v = 3 if v in (1, 2) else v
+    return COAT_LENGTHS[COAT_VALUES.index(v)] if v in COAT_VALUES else COAT_LENGTHS[0]
 
 def part_outfit(info_):
     """'c' = trench coat only, 't' = T-shirt only, 'b' = both outfits"""
@@ -406,6 +531,7 @@ class Pad:
     def __init__(self, app):
         import ctypes, ctypes.util
         self.app = app; self.ok = False; self.ctrl = None; self.prev = [0] * 17; self.held = {}; self.lib = None
+        self.ctrls = {}                                                # v1.3: instance id -> handle, every pad
         self.mute_until = 0
         for nm in ("libSDL2-2.0.so.0", ctypes.util.find_library("SDL2") or "", "SDL2.dll"):
             if not nm: continue
@@ -419,23 +545,48 @@ class Pad:
         L.SDL_GameControllerGetAxis.argtypes = [c.c_void_p, c.c_int]; L.SDL_GameControllerGetAxis.restype = c.c_int16
         L.SDL_GameControllerGetAttached.argtypes = [c.c_void_p]
         L.SDL_GameControllerName.argtypes = [c.c_void_p]; L.SDL_GameControllerName.restype = c.c_char_p
+        L.SDL_GameControllerClose.argtypes = [c.c_void_p]
+        L.SDL_JoystickGetDeviceInstanceID.argtypes = [c.c_int]; L.SDL_JoystickGetDeviceInstanceID.restype = c.c_int32
         L.SDL_SetHint(b"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", b"1")
         if L.SDL_Init(0x200 | 0x2000) != 0: log("controller: SDL could not start"); return
         self.ok = True; self.next_scan = 0; self.errors = 0
         app.root.after(60, self.poll)
 
     def open(self):
+        """v1.3 (user, Nov 26: "played docked ... my Steam Controller was not responsive in the launcher"): every
+        connected controller is opened and read together. Before, only the FIRST one was - docked, that is still the
+        Deck's own built-in controls, so a Steam Controller / other pad was never read. New pads are picked up every 2 s."""
         L = self.lib
-        if self.ctrl and L.SDL_GameControllerGetAttached(self.ctrl): return True
-        if time.time() < self.next_scan: return False
-        self.next_scan = time.time() + 2.0; L.SDL_PumpEvents()
-        for i in range(L.SDL_NumJoysticks()):
-            if L.SDL_IsGameController(i):
-                self.ctrl = L.SDL_GameControllerOpen(i)
-                if self.ctrl:
-                    log("controller: %s - D-pad moves, A selects, B goes back, LB/RB switch tabs" % (L.SDL_GameControllerName(self.ctrl) or b"?").decode("utf-8", "replace"))
-                    return True
-        self.ctrl = None; return False
+        for iid, h in list(self.ctrls.items()):
+            if not L.SDL_GameControllerGetAttached(h):
+                try: L.SDL_GameControllerClose(h)
+                except Exception: pass
+                del self.ctrls[iid]; log("controller: one controller disconnected (%d left)" % len(self.ctrls))
+        if time.time() >= self.next_scan:
+            self.next_scan = time.time() + 2.0; L.SDL_PumpEvents()
+            for i in range(L.SDL_NumJoysticks()):
+                if not L.SDL_IsGameController(i): continue
+                iid = L.SDL_JoystickGetDeviceInstanceID(i)
+                if iid in self.ctrls: continue
+                h = L.SDL_GameControllerOpen(i)
+                if h:
+                    self.ctrls[iid] = h
+                    log("controller: %s - D-pad moves, A selects, B goes back, LB/RB switch tabs (%d connected)" % (
+                        (L.SDL_GameControllerName(h) or b"?").decode("utf-8", "replace"), len(self.ctrls)))
+        self.ctrl = next(iter(self.ctrls.values()), None)
+        return bool(self.ctrls)
+
+    def read(self):
+        """v1.3: all controllers together - a button counts if it is down on any of them, each stick / trigger takes the
+        one pushed furthest"""
+        L = self.lib; L.SDL_GameControllerUpdate()
+        cur = [0] * 15; ax = [0] * 6
+        for h in self.ctrls.values():
+            for i in range(15): cur[i] |= L.SDL_GameControllerGetButton(h, i)
+            for i in range(6):
+                v = L.SDL_GameControllerGetAxis(h, i)
+                if abs(v) > abs(ax[i]): ax[i] = v
+        return cur + [int(ax[4] > 16000), int(ax[5] > 16000)], ax
 
     def safe_button(self, b):
         try: self.app.pad_button(b)
@@ -445,10 +596,8 @@ class Pad:
     def poll(self):
         try:
             if self.open():
-                L = self.lib; L.SDL_GameControllerUpdate()
-                cur = [L.SDL_GameControllerGetButton(self.ctrl, i) for i in range(15)] + [int(L.SDL_GameControllerGetAxis(self.ctrl, 4) > 16000),
-                       int(L.SDL_GameControllerGetAxis(self.ctrl, 5) > 16000)]
-                lx, ly = L.SDL_GameControllerGetAxis(self.ctrl, 0), L.SDL_GameControllerGetAxis(self.ctrl, 1)
+                L = self.lib; cur, ax = self.read()                      # v1.3: every controller
+                lx, ly = ax[0], ax[1]
                 cur[self.UP] |= ly < -20000; cur[self.DOWN] |= ly > 20000; cur[self.LEFT] |= lx < -20000; cur[self.RIGHT] |= lx > 20000
                 now = time.time()
                 # v0.7.1: STEAM KEYBOARD MODE. Steam + X opens Steam's own keyboard; while it is open every button is
@@ -469,9 +618,10 @@ class Pad:
                     g_ = self.app.root.grab_current()
                     if isinstance(g_, Keyboard): g_.hold_caps(bool(cur[self.LT]))
                 # v0.4: while you type in a text box the buttons belong to the Steam keyboard - only B (leave the box) counts
-                try: typing = self.app.root.focus_get() is not None and self.app.root.focus_get().winfo_class() == "TEntry"
+                try: typing = self.app.root.focus_get() is not None and self.app.root.focus_get().winfo_class() in ("TEntry", "Entry") \
+                              and not isinstance(self.app.root.grab_current(), Keyboard)     # v1.1: the launcher's keyboard reads every button
                 except Exception: typing = False
-                if not muted and not typing: self.app.cursor_step(L, self.ctrl, cur, self.prev)
+                if not muted and not typing: self.app.cursor_step(ax, cur, self.prev)
                 for b in range(17):
                     if muted or (typing and b in (self.START, self.X, self.Y, self.LB, self.RB, self.LT, self.RT, self.BACK)):
                         continue                                              # in a text box: move, A, B only
@@ -857,6 +1007,51 @@ def plugin_level_memory(game):
     return 0
 
 
+def plugin_info(game):
+    """v1.2: Extended Cut in this game? -> {"dir", "version" (major, minor) or None, "ini_library"} or None"""
+    for rel in (("scripts",), ("scripts", "Extended Cut")):
+        d = os.path.join(game, *rel)
+        if not os.path.isfile(os.path.join(d, "ExtendedCut.asi")): continue
+        ver = None; lib = ""
+        try:
+            m = re.search(r"Extended Cut v(\d+)\.(\d+)", open(os.path.join(d, "ExtendedCut.log"), encoding="latin-1").readline())
+            if m: ver = (int(m.group(1)), int(m.group(2)))
+        except OSError: pass
+        try:
+            sec = ""
+            for line in open(os.path.join(d, "ExtendedCut.ini"), encoding="latin-1"):
+                s = line.strip()
+                if s.startswith("["): sec = s.lower(); continue
+                m = re.match(r"Library\s*=\s*([^;]*)", s) if sec == "[costume]" else None
+                if m: lib = m.group(1).strip()
+        except OSError: pass
+        return {"dir": d, "version": ver, "ini_library": lib}
+    return None
+
+
+def plugin_reads_library(pi):
+    """v1.2: plugin v1.58+ reads the Costume Library itself (no Send / no picker copies). No log yet = assume a new one"""
+    return pi is not None and (pi["version"] is None or pi["version"] >= (1, 58))
+
+
+def same_folder(a, b):
+    """v1.2: the plugin's Windows path (Z: drive, backslashes) and the launcher's Linux path name the same folder"""
+    def norm(p):
+        p = (p or "").strip().replace("\\", "/")
+        if os.name != "nt" and re.match(r"^[zZ]:/", p): p = p[2:]
+        return os.path.normcase(os.path.normpath(p)) if p else ""
+    return norm(a) == norm(b)
+
+
+def folder_size(d):
+    n = 0
+    for dp, dn, fs in os.walk(d):
+        for f in fs:
+            try: n += os.path.getsize(os.path.join(dp, f))
+            except OSError: pass
+    return n
+
+
 def browse(root, title, start, mode="file", places=()):
     if os.name == "nt":                                # v0.8.7: Windows - one button per drive (C:, D: ...), so you can leave C:
         import string
@@ -917,12 +1112,18 @@ class Launcher:
                 os.makedirs(self.g.cdir, exist_ok=True); open(os.path.join(self.g.cdir, "variants_path.txt"), "w").write(vd)
             except OSError: pass
 
-        top = ttk.Frame(root, padding=(10, 6)); top.pack(fill="x")
+        self.backup_kits_once()                                                                      # v1.5
+        self.plugin = plugin_info(game_dir); self.shared = plugin_reads_library(self.plugin)        # v1.2
+        if self.shared: self.share_library()
+        top = ttk.Frame(root, padding=(10, 6)); top.pack(fill="x"); self.top_frame = top
+        if self.settings.get("update_check", True):            # v1.5: update notice (bar only when there is news)
+            threading.Thread(target=self.check_updates, daemon=True).start()
         self.paths = tk.StringVar(); self._update_paths()
         ttk.Label(top, textvariable=self.paths).pack(side="left")
         ttk.Button(top, text="Library folder...", command=self.change_library).pack(side="right")
         ttk.Button(top, text="Game folder...", command=self.change_game).pack(side="right", padx=(0, 6))   # v0.8.7
         ttk.Button(top, text="Rescan library", command=self.rescan).pack(side="right", padx=6)
+        ttk.Button(top, text="Setup check", command=self.setup_check).pack(side="right")          # v1.6.3
         root.bind("<F5>", lambda e: self.rescan())
 
         # v0.2: tabs and log on a draggable divider (drag the bar above the log up or down)
@@ -969,6 +1170,7 @@ class Launcher:
             elif self.combos:
                 self.combos[2 if len(self.combos) > 2 else 0].focus_set()
         root.after(500, first_focus)
+        root.after(1200, self.setup_check_auto)        # v1.6.3: only when something needed is missing
 
     # v0.2.1: every section has draggable dividers; each set of dividers is remembered (handheld and docked apart)
     def add_pane(self, name, pw, fracs):
@@ -1059,6 +1261,59 @@ class Launcher:
         if getattr(self, "_rescan_after_job", False):
             self._rescan_after_job = False; self.rescan()
 
+    def backup_kits_once(self):
+        """v1.5: the first start of a new launcher version copies your kits + launcher settings to
+        <library>/_backup/<date> before <version> (the _ keeps it out of every list). Kits are never changed by an update -
+        this is only a safety copy."""
+        st = load_settings()
+        if st.get("last_version") == VERSION: return
+        try:
+            kits = os.path.join(self.g.lib, "Kits")
+            if os.path.isdir(kits) and any(os.scandir(kits)):
+                dst = os.path.join(self.g.lib, "_backup", "%s before %s" % (time.strftime("%Y-%m-%d %H%M"), VERSION))
+                shutil.copytree(kits, os.path.join(dst, "Kits"))
+                if os.path.isfile(SETTINGS): shutil.copy2(SETTINGS, os.path.join(dst, "launcher_settings.json"))
+                log("New launcher version %s: your kits were copied to %s (safety copy)" % (VERSION, dst))
+        except Exception as ex:
+            log("kit safety copy failed: %s" % ex); return
+        st["last_version"] = VERSION; save_settings(st); self.settings["last_version"] = VERSION
+
+    def check_updates(self):
+        try:
+            rel = latest_release()
+        except Exception as ex:
+            log("update check: GitHub not reachable (%s) - no notice" % type(ex).__name__); return
+        if not rel or not rel["ec"]: return
+        have_ec = installed_ec_version(self.game_dir)
+        news, cur = [], []
+        if have_ec:
+            if ver_tuple(rel["ec"]) > ver_tuple(have_ec): news.append("Extended Cut %s  (you have %s)" % (rel["ec"], have_ec))
+            else: cur.append("Extended Cut %s" % have_ec)
+        if rel["launcher"]:
+            if ver_tuple(rel["launcher"]) > ver_tuple(VERSION): news.append("Costume Launcher %s  (you have %s)" % (rel["launcher"], VERSION))
+            else: cur.append("Costume Launcher %s" % VERSION)
+        if not news and not cur: return
+        log("update check: newest release %s (launcher %s) - %s" % (rel["ec"], rel["launcher"] or "-", "; ".join(news) if news else "up to date"))
+        if news: self.root.after(0, lambda: self.show_update_bar(news, cur, rel["url"]))   # v1.6.4 (user): no bar when all is current
+
+    def show_update_bar(self, news, cur, url):
+        upd = bool(news)
+        bg = "#2e2608" if upd else "#0e2a14"; fg = "#f0c83c" if upd else "#7fd88f"
+        bar = tk.Frame(self.root, background=bg, highlightthickness=1, highlightbackground=fg)
+        text = ("Update available:   " + "     +     ".join(news)) if upd else ("You have the latest:   " + "  and  ".join(cur))
+        tk.Label(bar, text=text, background=bg, foreground=fg, font=("TkDefaultFont", 11, "bold")).pack(side="left", padx=12, pady=8)
+        def close(): bar.destroy()
+        def open_page():
+            import webbrowser
+            try: webbrowser.open(url)
+            except Exception as ex: log("could not open %s: %s" % (url, ex))
+            log("Release page: %s" % url)
+        if upd:      # buttons right after the text: they stay on screen on a narrow window
+            ttk.Button(bar, text="Get it (release page)", style="Accent.TButton", command=open_page).pack(side="left", padx=6, pady=6)
+        ttk.Button(bar, text="OK" if not upd else "Later", command=close).pack(side="left", padx=6, pady=6)
+        bar.pack(fill="x", before=self.top_frame)
+        if not upd: self.root.after(10000, lambda: bar.winfo_exists() and bar.destroy())
+
     def set_buttons(self, state):
         for b in self.job_buttons: b.configure(state=state)
 
@@ -1082,6 +1337,7 @@ class Launcher:
         os.makedirs(self.g.cdir, exist_ok=True)
         open(os.path.join(self.g.cdir, "library_path.txt"), "w", encoding="utf-8").write(p)
         self.g = cm.Game(self.game_dir); self._update_paths(); self.refresh_costumes(); self.refresh_shirt_costumes()
+        if hasattr(self, "gib_hd"): self.gib_hd.set(cm.gib_hd_on(self.g))     # v1.4: the new game's setting
         log("Library is now: %s (%d costumes)" % (self.g.lib, len(self.g.costumes()) - 1))
 
     # ------------------------------------------------------------ Costumes tab
@@ -1127,11 +1383,24 @@ class Launcher:
         self.kit_var = tk.StringVar()
         self.kit_combo = CostumeMenu(k, self.kit_var, [], command=lambda n: (setattr(self, "_pv_shown", None), self.preview_skull(n)), with_default=False, width=32)
         self.kit_combo.pack(anchor="w", pady=(2, 6)); self.root.after(10, lambda: self.hook_picker(self.kit_combo))
+        self.kit_info = tk.StringVar()                                         # v1.2: where the kit came from + its parts
+        ttk.Label(k, textvariable=self.kit_info, style="Dim.TLabel", wraplength=440, justify="left").pack(anchor="w", pady=(0, 6))
+        self.kit_var.trace_add("write", lambda *a: self.root.after_idle(self.show_kit_info))
         kb = ttk.Frame(k); kb.pack(anchor="w")
-        ttk.Button(kb, text="Use it for the whole game", command=lambda: self.use_for_all(self.kit_var.get()), style="Accent.TButton").pack(side="left")
-        ttk.Button(kb, text="Edit in the builder", command=self.kit_edit).pack(side="left", padx=6)
+        if self.shared:      # v1.5: kits are picked IN THE GAME - this box only manages them (mockups Launcher_simple_v1)
+            ttk.Button(kb, text="Edit in the builder", command=self.kit_edit, style="Accent.TButton").pack(side="left")
+            ttk.Button(kb, text="+ New kit", command=self.kit_new).pack(side="left", padx=6)
+        else:
+            ttk.Button(kb, text="Use it for the whole game", command=lambda: self.use_for_all(self.kit_var.get()), style="Accent.TButton").pack(side="left")
+            ttk.Button(kb, text="Edit in the builder", command=self.kit_edit).pack(side="left", padx=6)
+        kb2 = ttk.Frame(k); kb2.pack(anchor="w", pady=(6, 0))
+        ttk.Button(kb2, text="Rename...", command=self.kit_rename).pack(side="left")
+        ttk.Button(kb2, text="Move to group...", command=self.kit_move).pack(side="left", padx=6)
+        if self.shared: ttk.Button(kb2, text="Delete kit", command=self.kit_delete).pack(side="left")
 
-        q = ttk.LabelFrame(right, text=" Kit builder ", padding=10); q.pack(fill="x", pady=(12, 0))
+        if self.shared: self.build_shared(right)                              # v1.2: right under the kit (mockup 6)
+        self.kb_holder = ttk.Frame(right); self.kb_holder.pack(fill="x")      # v1.5: the builder opens here on Edit / New kit
+        q = ttk.LabelFrame(self.kb_holder, text=" Kit builder ", padding=10); q.pack(fill="x", pady=(12, 0)); self.kb_box = q
         ttk.Label(q, text="Skull (from Skulls in your library)").pack(anchor="w")
         self.kb_skull = tk.StringVar()
         self.kb_skull_box = CostumeMenu(q, self.kb_skull, [], command=lambda n: self.kb_changed(), with_default=False, width=32)
@@ -1140,6 +1409,7 @@ class Launcher:
         self.mix_shirt = tk.StringVar(); self.mix_shirt_frame = ttk.Frame(q); self.mix_shirt_frame.pack(anchor="w", pady=(2, 6))
         ttk.Label(q, text="Parts (empty = your base layer)").pack(anchor="w")
         self.kb_parts_frame = ttk.Frame(q); self.kb_parts_frame.pack(anchor="w", fill="x", pady=(2, 6)); self.kb_parts = {}
+        self.kb_coat = tk.StringVar(value=COAT_LENGTHS[0])        # v1.6: the kit's coat length (plugin v1.157+)
         self.kb_fit_btn = ttk.Button(q, text="Adjust the skull fit  >", command=self.kb_toggle_fit); self.kb_fit_btn.pack(anchor="w")
         self.kb_fit_frame = ttk.Frame(q); self.kb_fit = {}
         for i, (key, label, lo, hi, d) in enumerate([("fabric", "Fabric", 0, 1, 1.0), ("x0", "Left edge", 0, 0.4, 0.13), ("x1", "Right edge", 0.6, 1, 0.83),
@@ -1153,37 +1423,60 @@ class Launcher:
         ttk.Button(self.kb_fit_frame, text="Reset", command=lambda: ([v.set(d) for v, d in self.kb_fit.values()], self.kb_changed())).grid(row=8, column=0, sticky="w", pady=(4, 0))
         bb = ttk.Frame(q); bb.pack(anchor="w", pady=(10, 0))
         ttk.Button(bb, text="Save kit...", command=self.kit_save, style="Accent.TButton").pack(side="left")
-        ttk.Button(bb, text="Use for the whole game", command=self.kit_use).pack(side="left", padx=6)
-        ttk.Button(bb, text="Delete kit", command=self.kit_delete).pack(side="left")
+        if self.shared:                                          # v1.5
+            ttk.Button(bb, text="Close the builder", command=lambda: self.show_builder(False)).pack(side="left", padx=6)
+            ttk.Label(q, text="Saved kits show in the game after \"Reload costume files\" (Extended menu > Costume tab).",
+                      style="Dim.TLabel", wraplength=440, justify="left").pack(anchor="w", pady=(6, 0))
+            q.pack_forget()
+        else:
+            ttk.Button(bb, text="Use for the whole game", command=self.kit_use).pack(side="left", padx=6)
+            ttk.Button(bb, text="Delete kit", command=self.kit_delete).pack(side="left")
         self.kb_name = None                                     # the kit loaded into the builder (None = new)
 
+        lv = right
+        if self.shared:      # v1.5: everything for the level files folded under one bar (only needed without the plugin)
+            self.lv_btn = ttk.Button(right, text="Level files - only without the Extended Cut plugin   >", command=self.toggle_level_files)
+            self.lv_btn.pack(fill="x", pady=(16, 0))
+            self.lv_frame = lv = ttk.Frame(right)
+            ttk.Label(lv, text="Only needed if you play WITHOUT the Extended Cut plugin\n(or want a kit baked into the level files).",
+                      style="Warn.TLabel", justify="left").pack(anchor="w", pady=(8, 0))
+            ttk.Button(lv, text="Use the kit above for the whole game", command=lambda: self.use_for_all(self.kit_var.get()),
+                       style="Accent.TButton").pack(anchor="w", pady=(8, 0))
         self.skull_too = tk.BooleanVar(value=True)
-        ttk.Checkbutton(right, text="Also use its in-game skulls", variable=self.skull_too).pack(anchor="w", pady=(8, 0))
+        ttk.Checkbutton(lv, text="Also use its in-game skulls", variable=self.skull_too).pack(anchor="w", pady=(8, 0))
+        # v1.4: HD gib sprites (64x64 blood chunks + brain pieces instead of 16x16) - written on Apply / Play, off = originals
+        self.gib_hd = tk.BooleanVar(value=cm.gib_hd_on(self.g))
+        ttk.Checkbutton(lv, text="HD gib sprites (sharper blood chunks and brain pieces)", variable=self.gib_hd,
+                        command=self.choices_changed).pack(anchor="w", pady=(4, 0))
 
         # v0.5: the per-level list is folded away until asked for
-        self.rows_btn = ttk.Button(right, text="Per-level choices  >", command=self.toggle_rows); self.rows_btn.pack(anchor="w", pady=(10, 0))
+        self.rows_btn = ttk.Button(lv, text="Per-level choices  >", command=self.toggle_rows); self.rows_btn.pack(anchor="w", pady=(10, 0))
         self._rows_pane = left; self._rows_open = True
         self.root.after(30, lambda: self.toggle_rows(False))
 
-        a = ttk.LabelFrame(right, text=" Game files ", padding=10); a.pack(fill="x", pady=(12, 0))
+        a = ttk.LabelFrame(lv, text=" Level files (the old way) " if self.shared else " Game files ", padding=10); a.pack(fill="x", pady=(12, 0))
         b1 = ttk.Button(a, text="Preview changes", command=self.preview); b1.pack(fill="x", pady=2)
         ttk.Label(a, text="lists what Apply would change", style="Dim.TLabel").pack(anchor="w")
         b2 = ttk.Button(a, text="Apply to the game", command=self.apply, style="Accent.TButton"); b2.pack(fill="x", pady=(8, 2))
         ttk.Label(a, text="writes your choices (game must be closed)", style="Dim.TLabel").pack(anchor="w")
-        b5 = ttk.Button(a, text="Send to in-game picker", command=self.send_picker); b5.pack(fill="x", pady=(8, 2))   # v0.9.24
-        ttk.Label(a, text="your picked costumes -> Extended menu > Costume tab\n(switch them while you play; Extended Cut plugin v1.12+)", style="Dim.TLabel", justify="left").pack(anchor="w")
-        b7 = ttk.Button(a, text="Send changes to the game", command=self.send_changes, style="Accent.TButton"); b7.pack(fill="x", pady=(8, 2))   # v0.9.28
-        ttk.Label(a, text="only kits / costumes you added or changed since the last send\n(fast - removed ones disappear from the game too)", style="Dim.TLabel", justify="left").pack(anchor="w")
-        b6 = ttk.Button(a, text="Send whole library to the game", command=self.send_library); b6.pack(fill="x", pady=(8, 2))   # v0.9.25
-        ttk.Label(a, text="every kit, costume and mix + the PC Exclusive skins\n-> the Costume tab (nothing has to be picked for a level)", style="Dim.TLabel", justify="left").pack(anchor="w")
+        b5 = None
+        if not self.shared:                       # v1.2: plugin v1.58+ reads the library itself - nothing to send
+            b5 = ttk.Button(a, text="Send to in-game picker", command=self.send_picker); b5.pack(fill="x", pady=(8, 2))   # v0.9.24
+            ttk.Label(a, text="your picked costumes -> Extended menu > Costume tab\n(switch them while you play; Extended Cut plugin v1.12+)", style="Dim.TLabel", justify="left").pack(anchor="w")
+            b7 = ttk.Button(a, text="Send changes to the game", command=self.send_changes, style="Accent.TButton"); b7.pack(fill="x", pady=(8, 2))   # v0.9.28
+            ttk.Label(a, text="only kits / costumes you added or changed since the last send\n(fast - removed ones disappear from the game too)", style="Dim.TLabel", justify="left").pack(anchor="w")
+            b6 = ttk.Button(a, text="Send whole library to the game", command=self.send_library); b6.pack(fill="x", pady=(8, 2))   # v0.9.25
+            ttk.Label(a, text="every kit, costume and mix + the PC Exclusive skins\n-> the Costume tab (nothing has to be picked for a level)", style="Dim.TLabel", justify="left").pack(anchor="w")
+        else:
+            ttk.Label(a, text="Only needed without the Extended Cut Costume tab:\nwrites costumes into the level files per mission.", style="Dim.TLabel", justify="left").pack(anchor="w", pady=(8, 0))
         b3 = ttk.Button(a, text="Check (verify)", command=self.verify); b3.pack(fill="x", pady=(8, 2))
         ttk.Label(a, text="is every costume really in the game?", style="Dim.TLabel").pack(anchor="w")
         self.pending = tk.StringVar(); ttk.Label(a, textvariable=self.pending, style="Warn.TLabel", wraplength=400).pack(anchor="w", pady=(8, 0))
 
-        r = ttk.LabelFrame(right, text=" Reset ", padding=10); r.pack(fill="x", pady=(12, 0))
+        r = ttk.LabelFrame(lv, text=" Reset ", padding=10); r.pack(fill="x", pady=(12, 0))
         b4 = ttk.Button(r, text="Everything back to original", command=self.all_original); b4.pack(fill="x", pady=2)
         ttk.Label(r, text="all to Default + apply; your library\nis not touched", style="Dim.TLabel").pack(anchor="w")
-        self.job_buttons = [b1, b2, b3, b4, b5]
+        self.job_buttons = [b for b in (b1, b2, b3, b4, b5) if b is not None]
         self.migrate_part_names()                                    # v0.9.13
         self.refresh_costumes(); self.refresh_mixes(); self.refresh_builder()
 
@@ -1226,7 +1519,7 @@ class Launcher:
             self.combos.append(c)
         self.kit_combo.set_names(names)
         if not self.kit_var.get() and len(names) > 1: self.kit_var.set(names[1])
-        self.choices_changed()
+        self.choices_changed(); self.refresh_shared()
 
     def preview_skull(self, name):
         """v0.1.3: show the in-game skull(s) of a costume in the middle of the Costumes tab"""
@@ -1270,10 +1563,12 @@ class Launcher:
 
     def choices_changed(self):
         changed = [k for k, v in self.vars.items() if v.get() != self.g.costume_of(k)]
+        if hasattr(self, "gib_hd") and self.gib_hd.get() != cm.gib_hd_on(self.g): changed.append(cm.GIBHD_KEY)
         self.pending.set("%d not applied yet" % len(changed) if changed else "")
 
     def store_choices(self):
         for k, v in self.vars.items(): self.g.state[k] = v.get()
+        if hasattr(self, "gib_hd"): self.g.state[cm.GIBHD_KEY] = "on" if self.gib_hd.get() else "off"
         self.g.save()
 
     # ---- v0.6 kit builder ---------------------------------------------------------------------------------------------
@@ -1408,7 +1703,9 @@ A kit only points at parts, a skull and a shirt background - no pictures are cop
         a = ttk.LabelFrame(right, text=" Add ", padding=10); a.pack(fill="x")
         for t, fn in (("New part folder...", self.ps_new_part), ("Add a picture to the selected part...", self.ps_add_picture),
                       ("Add a skull...", self.ps_add_skull), ("Add a shirt background...", self.ps_add_background),
-                      ("Add the PC-exclusive T-shirts (from your game)", self.ps_add_pc_exclusives)):            # v0.8.9
+                      ("Add a whole folder (download / templates)...", self.ps_add_folder),                   # v1.6.2
+                      ("Add the PC-exclusive T-shirts (from your game)", self.ps_add_pc_exclusives),            # v0.8.9
+                      ("Save the game's own outfits (to Game outfits)", self.ps_save_game_outfits)):          # v1.5
             ttk.Button(a, text=t, command=fn).pack(fill="x", pady=2)
         e = ttk.LabelFrame(right, text=" Selected ", padding=10); e.pack(fill="x", pady=(12, 0))
         for t, fn in (("Rename...", self.ps_rename), ("Remove (to _removed)", self.ps_remove), ("Open its folder", self.ps_open)):
@@ -1424,6 +1721,24 @@ A kit only points at parts, a skull and a shirt background - no pictures are cop
                    "Nothing in the game is changed; existing files are never overwritten."): return
         self._rescan_after_job = True                   # v0.9.20 (review): rescan once the job is done (it skipped while busy)
         self.run_bg("Add the PC-exclusive T-shirts", lambda: cm.extract_pc_exclusives(self.g))
+
+    def ps_save_game_outfits(self):
+        """v1.5: the four retail outfits (T-shirt, trench coat, prison, jungle) from the player's own level files ->
+        <library>/Game outfits (NOT Parts), in folders named like the Parts folders"""
+        dest = os.path.join(self.g.lib, "Game outfits")
+        if not ask(self.root, "The game's own outfits", "Save the game's own Punisher outfits from your game files?\n\n"
+                   "T-shirt, trench coat, prison and jungle - the original pictures, even where a costume replaced them.\n"
+                   "They go into a separate folder, \"Game outfits\" in your library (not into Parts), in folders named\n"
+                   "like your Parts folders: copy a picture into the Parts folder of the same name to use it in a kit.\n"
+                   "Prison and jungle fit the T-shirt piece for piece, so they work as T-shirt parts in any mission.\n\n"
+                   "Nothing in the game is changed; existing files are never overwritten."): return
+        import punisher_textures as pt
+        def job():
+            pt.export_game_outfits(self.g, dest)
+            if os.path.isdir(dest):
+                try: subprocess.Popen(["xdg-open", dest] if os.name != "nt" else ["explorer", dest])
+                except Exception as ex: log("could not open the folder: %s" % ex)
+        self.run_bg("Save the game's own outfits", job)
 
     def refresh_parts(self, select=None):
         t = self.ps_tree; t.delete(*t.get_children()); self.ps_items = {}
@@ -1485,10 +1800,26 @@ A kit only points at parts, a skull and a shirt background - no pictures are cop
             self.ps_img.configure(image="")
         self.ps_info.set(info_)
 
-    def _pick(self, title):
-        return browse(self.root, title, os.path.expanduser("~/Downloads") if os.path.isdir(os.path.expanduser("~/Downloads")) else os.path.expanduser("~"),
-                      places=(("Downloads", os.path.expanduser("~/Downloads")), ("Pictures", os.path.expanduser("~/Pictures")),
-                              ("Library", self.g.lib), ("Home", os.path.expanduser("~"))))
+    def _pick_start(self):
+        """v1.6.2 (user: setting up = many pictures from one download): the picker opens where you picked last time
+        (kept in launcher_settings.json "last_pick_dir"), else Downloads, else your home folder"""
+        last = self.settings.get("last_pick_dir", "")
+        if last and os.path.isdir(last): return last
+        dl = os.path.expanduser("~/Downloads")
+        return dl if os.path.isdir(dl) else os.path.expanduser("~")
+
+    def _pick_remember(self, p):
+        if not p: return
+        d = p if os.path.isdir(p) else os.path.dirname(p)
+        if os.path.isdir(d) and d != self.settings.get("last_pick_dir"):
+            self.settings["last_pick_dir"] = d
+            st = load_settings(); st["last_pick_dir"] = d; save_settings(st)
+
+    def _pick(self, title, mode="file"):
+        p = browse(self.root, title, self._pick_start(), mode,
+                   places=(("Downloads", os.path.expanduser("~/Downloads")), ("Pictures", os.path.expanduser("~/Pictures")),
+                           ("Library", self.g.lib), ("Home", os.path.expanduser("~"))))
+        self._pick_remember(p); return p
 
     def ps_new_part(self):
         if self._busy_note(): return
@@ -1548,6 +1879,7 @@ A kit only points at parts, a skull and a shirt background - no pictures are cop
         if os.path.isfile(dst) and not ask(self.root, "Add a skull", "%s / %s already exists. Replace it?" % (g_, name)): return
         os.makedirs(os.path.dirname(dst), exist_ok=True); Image.open(src).convert("RGBA").save(dst)
         log("Skull added: %s / %s" % (g_, name)); self.refresh_parts(select=dst); self.refresh_builder()
+        if self.shared: self.sync_worn()                 # v1.2: its worn in-game version for the game
 
     def ps_add_background(self):
         if self._busy_note(): return
@@ -1558,6 +1890,61 @@ A kit only points at parts, a skull and a shirt background - no pictures are cop
         d = os.path.join(self.g.lib, "Shirt Backgrounds"); os.makedirs(d, exist_ok=True); dst = os.path.join(d, name + ".png")
         Image.open(src).convert("RGB").save(dst); log("Shirt background added: %s" % name)
         self.refresh_parts(select=dst); self.refresh_mixes()
+
+    LIB_TOP = ("Parts", "Skulls", "Shirt Backgrounds", "Kits")
+    PART_RE = re.compile(r"\(\s*[tTcC]?\d{1,2}(\s*-\s*[tTcC]?\d{1,2})?\s*\)\s*$")
+
+    def _folder_plan(self, src):
+        """v1.6.2: what a downloaded folder is -> [(from folder, to folder in the library)], or [] if not recognised.
+        Knows: a Costume Library (Parts / Skulls / Shirt Backgrounds / Kits inside, or a 'Costume Library' folder in it),
+        one part folder ('Sleeves (t08)'), a folder of part folders (+ Shirt Backgrounds / Skulls), an old-style
+        costume folder (T-shirt / Trench / in-game skull inside)"""
+        lib = self.g.lib; subs = [d for d in os.listdir(src) if os.path.isdir(os.path.join(src, d)) and not d.startswith(".")]
+        low = {d.lower(): d for d in subs}
+        if "costume library" in low and not any(t.lower() in low for t in self.LIB_TOP):
+            return self._folder_plan(os.path.join(src, low["costume library"]))
+        if self.PART_RE.search(os.path.basename(src)):
+            return [(src, os.path.join(lib, "Parts", os.path.basename(src)))]
+        # library folders (Parts / Skulls / Shirt Backgrounds / Kits) + loose part folders ('Sleeves (t08)') side by side
+        plan = [(os.path.join(src, low[t.lower()]), os.path.join(lib, t)) for t in self.LIB_TOP if t.lower() in low]
+        plan += [(os.path.join(src, d), os.path.join(lib, "Parts", d)) for d in subs if self.PART_RE.search(d)]
+        if plan: return plan
+        if any(k in low for k in ("t-shirt", "tshirt", "trench", "in-game skull")):
+            return [(src, os.path.join(lib, os.path.basename(src)))]
+        return []
+
+    def ps_add_folder(self):
+        """v1.6.2 (user: people get confused setting up): add a whole downloaded folder in one go - it is COPIED into
+        the right places of your library (merged; a file that is already there is never replaced)"""
+        if self._busy_note(): return
+        src = self._pick("Folder to add (open it, then 'Use this folder')", "dir")
+        if not src or not os.path.isdir(src): return
+        if os.path.abspath(src).lower().startswith(os.path.abspath(self.g.lib).lower()):
+            info(self.root, "Add a folder", "That folder is already inside your library - nothing to add."); return
+        plan = self._folder_plan(src)
+        if not plan:
+            info(self.root, "Add a folder", "The launcher does not know where this folder goes.\n\n"
+                 "It understands:\n  - a Costume Library (with Parts / Skulls / Shirt Backgrounds / Kits inside)\n"
+                 "  - a part folder whose name ends in its code, e.g. 'Sleeves (t08)'\n"
+                 "  - a folder holding part folders like that (+ Shirt Backgrounds / Skulls)\n"
+                 "  - a complete costume folder (T-shirt / Trench inside)\n\n"
+                 "Single pictures: use Add a picture / Add a skull / Add a shirt background."); return
+        show = "\n".join("  %s  ->  %s" % (os.path.relpath(a, os.path.dirname(src)), os.path.relpath(b, self.g.lib)) for a, b in plan[:14])
+        if len(plan) > 14: show += "\n  ... and %d more" % (len(plan) - 14)
+        if not ask(self.root, "Add a folder", "Copy into your library?\n\n%s\n\nFiles already in your library are kept (never replaced)." % show): return
+        new = kept = 0
+        for a, b in plan:
+            for dp, dn, fs in os.walk(a):
+                dn[:] = [d for d in dn if not d.startswith(".")]
+                for f in fs:
+                    if f.lower() in ("thumbs.db", "desktop.ini") or f.startswith("."): continue
+                    s_ = os.path.join(dp, f); d_ = os.path.join(b, os.path.relpath(s_, a))
+                    if os.path.exists(d_): kept += 1; continue
+                    os.makedirs(os.path.dirname(d_), exist_ok=True); shutil.copy2(s_, d_); new += 1
+        log("Added folder %s: %d file(s) copied, %d already there (kept)" % (os.path.basename(src), new, kept))
+        info(self.root, "Add a folder", "%d file(s) copied into your library%s." % (new, ", %d were already there (kept)" % kept if kept else ""))
+        self.rescan()
+        if self.shared and any(os.path.basename(b) == "Skulls" for a, b in plan): self.sync_worn()
 
     def kits_rewrite(self, fn):
         """apply fn(recipe) -> bool (changed) to every kit file; returns how many kits changed"""
@@ -1688,9 +2075,16 @@ A kit only points at parts, a skull and a shirt background - no pictures are cop
         r = 0
         for code, title in OUTFIT_GROUPS:
             grp = [(pt, i) for pt, i in main if part_outfit(i) == code]
-            if not grp: continue
+            if not grp and code != "c": continue
             ttk.Label(self.kb_parts_frame, text=title.upper(), style="Dim.TLabel").grid(row=r, column=0, columnspan=2, sticky="w", pady=(8 if r else 0, 1)); r += 1
             for part, info_ in grp: row(self.kb_parts_frame, r, part, info_); r += 1
+            if code == "c":                                # v1.6 (user): the coat length, right under the coat parts
+                ttk.Label(self.kb_parts_frame, text="   Coat length").grid(row=r, column=0, sticky="w", padx=(0, 8), pady=1)
+                cb = ttk.Combobox(self.kb_parts_frame, textvariable=self.kb_coat, values=COAT_LENGTHS, state="readonly", width=20)
+                cb.grid(row=r, column=1, sticky="w", pady=1); cb.bind("<<ComboboxSelected>>", lambda e: self.kb_changed()); r += 1
+                ttk.Label(self.kb_parts_frame, text="   Default = the Coat length row in the Extended menu (Costume tab).\n"
+                          "   Needs the Extended Cut plugin 1.157 or newer.", style="Dim.TLabel",
+                          justify="left").grid(row=r, column=0, columnspan=2, sticky="w", pady=(0, 2)); r += 1
         main = [None] * r                                  # rows used (the Misc button goes below them)
         if face:
             ff = ttk.Frame(self.kb_parts_frame)
@@ -1713,9 +2107,12 @@ A kit only points at parts, a skull and a shirt background - no pictures are cop
             self.kb_fit_frame.pack(after=self.kb_fit_btn, anchor="w", pady=(4, 0)); self.kb_fit_btn.configure(text="Adjust the skull fit  v")
 
     def kb_recipe(self):
-        return {"parts": {p: v.get() for p, v in self.kb_parts.items() if v.get()},
-                "skull": self._skulls.get(self.kb_skull.get(), ""), "shirt": self.mix_shirt.get(),
-                "fit": {k: round(float(v.get()), 3) for k, (v, d) in self.kb_fit.items()}}
+        r = {"parts": {p: v.get() for p, v in self.kb_parts.items() if v.get()},
+             "skull": self._skulls.get(self.kb_skull.get(), ""), "shirt": self.mix_shirt.get(),
+             "fit": {k: round(float(v.get()), 3) for k, (v, d) in self.kb_fit.items()}}
+        cl = COAT_VALUES[COAT_LENGTHS.index(self.kb_coat.get())] if self.kb_coat.get() in COAT_LENGTHS else -1
+        if cl >= 0: r["coat_length"] = cl                   # v1.6: 0 Retail .. 4 2004 Beta; no key = the game's default
+        return r
 
     def kb_changed(self):
         if getattr(self, "_kb_job", None): self.root.after_cancel(self._kb_job)
@@ -1740,6 +2137,7 @@ A kit only points at parts, a skull and a shirt background - no pictures are cop
             self._kb_imgs = (ImageTk.PhotoImage(t1), ImageTk.PhotoImage(t2))
             for im in self._kb_imgs: tk.Label(self.pv_imgs, image=im, background=PAL["bg"]).pack(side="left", padx=6)
             picked = ["%s: %s" % (re.sub(r"\s*\([^)]*\)\s*$", "", p), st) for p, st in r["parts"].items()]
+            if "coat_length" in r: picked.append("Coat length: %s" % coat_name(r["coat_length"]))
             self.pv_note.set("texture  |  in game (approx.)" + ("\n" + ", ".join(picked) if picked else ""))
         except Exception as ex:
             self.pv_note.set("preview failed: %s" % ex)
@@ -1752,10 +2150,37 @@ A kit only points at parts, a skull and a shirt background - no pictures are cop
         self.kb_name = n[len(cm.KIT_PREFIX):]
         inv = {v: k for k, v in self._skulls.items()}
         if r.get("skull") in inv: self.kb_skull.set(inv[r["skull"]])
+        elif r.get("skull"):                              # v1.2: a kit saved in the game names the skull file only
+            hit = [k for v, k in inv.items() if os.path.basename(v).lower() == os.path.basename(r["skull"]).lower()]
+            if hit: self.kb_skull.set(hit[0])
         if r.get("shirt"): self.mix_shirt.set(r["shirt"])
         for p, v in self.kb_parts.items(): v.set((r.get("parts") or {}).get(p, ""))
         for k, (v, d) in self.kb_fit.items(): v.set((r.get("fit") or {}).get(k, d))
+        cl = r.get("coat_length")
+        self.kb_coat.set(coat_name(cl) if isinstance(cl, int) else COAT_LENGTHS[0])
         self.kb_preview(); log("Kit %s loaded into the builder." % self.kb_name)
+        self.show_builder(True)                                  # v1.5
+
+    def show_builder(self, show):
+        """v1.5: in shared mode the kit builder is folded away until Edit in the builder / + New kit"""
+        if not self.shared: return
+        if show: self.kb_box.pack(fill="x", pady=(12, 0))
+        else: self.kb_box.pack_forget()
+
+    def kit_new(self):
+        """v1.5: an empty kit in the builder (parts empty = your base layer)"""
+        self.kb_name = None
+        for v in self.kb_parts.values(): v.set("")
+        for v, d in self.kb_fit.values(): v.set(d)
+        self.kb_coat.set(COAT_LENGTHS[0])
+        self.show_builder(True); self.kb_preview(); log("Kit builder: new kit - pick a skull and parts, then Save kit...")
+
+    def toggle_level_files(self):
+        """v1.5: open / close the folded level-file tools"""
+        if self.lv_frame.winfo_ismapped():
+            self.lv_frame.pack_forget(); self.lv_btn.configure(text="Level files - only without the Extended Cut plugin   >")
+        else:
+            self.lv_frame.pack(fill="x", after=self.lv_btn); self.lv_btn.configure(text="Level files - only without the Extended Cut plugin   v")
 
     def kit_save(self, then_use=False):
         if self._busy_note(): return
@@ -1837,6 +2262,166 @@ A kit only points at parts, a skull and a shirt background - no pictures are cop
         for k, v in list(self.g.state.items()):
             if v == n: self.g.state[k] = cm.DEFAULT
         self.g.save(); self.kit_var.set(""); self.refresh_costumes()
+
+    # ---- v1.2: kits made in the game, Rename / Move to group, "Shared with the game"
+    def show_kit_info(self):
+        n = self.kit_var.get()
+        if not cm.is_kit(n): self.kit_info.set(""); return
+        r = cm.load_kit(self.g, n) or {}
+        lines = []
+        if r.get("made_in_game"):
+            try: when = time.strftime("%b %d", time.localtime(os.path.getmtime(cm.kit_file(self.g, n))))
+            except OSError: when = ""
+            lines.append("Saved in the game%s - Rename / Move to group to sort it." % ((" on " + when) if when else ""))
+        parts = [s for p, s in (r.get("parts") or {}).items() if s and s != "Default"]
+        if r.get("skull"): lines.append("Skull: %s" % os.path.splitext(os.path.basename(r["skull"]))[0])
+        if parts: lines.append("Parts: %s" % ", ".join(sorted(set(parts), key=str.lower)))
+        self.kit_info.set("\n".join(lines))
+
+    def _kit_relocate(self, old, new):
+        """move kit 'group/name' -> 'group2/name2' (its .json + saved skull shirt); missions, the builder and the game's
+        picked costume follow. Never overwrites"""
+        src, dst = cm.kit_file(self.g, cm.KIT_PREFIX + old), cm.kit_file(self.g, cm.KIT_PREFIX + new)
+        if os.path.normcase(src) == os.path.normcase(dst): return False
+        if os.path.exists(dst): info(self.root, "Kit", "A kit called %s already exists - nothing was changed." % new); return False
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if not self._safe_rename(src, dst): return False
+        ss, ds = os.path.splitext(src)[0] + ".shirt.png", os.path.splitext(dst)[0] + ".shirt.png"
+        if os.path.isfile(ss) and not os.path.exists(ds):
+            try: os.rename(ss, ds)
+            except OSError as ex: log("kit shirt not moved: %s" % ex)
+        try:                                                   # an emptied group folder goes (only if really empty)
+            d = os.path.dirname(src)
+            if os.path.normcase(d) != os.path.normcase(os.path.join(self.g.lib, "Kits")) and not os.listdir(d): os.rmdir(d)
+        except OSError: pass
+        o, nn = cm.KIT_PREFIX + old, cm.KIT_PREFIX + new
+        for k, v in list(self.g.state.items()):
+            if v == o: self.g.state[k] = nn
+        self.g.save()
+        if self.kb_name == old: self.kb_name = new
+        self.game_costume_renamed(old, new)
+        self.refresh_costumes(); self.kit_var.set(nn); self.refresh_shared()
+        log("Kit %s -> %s" % (old, new)); return True
+
+    def game_costume_renamed(self, old, new):
+        """the game remembers the picked kit by name ([Costume] Costume=Group / Name in ExtendedCut.ini) - follow a rename"""
+        if not self.plugin: return
+        ini = os.path.join(self.plugin["dir"], "ExtendedCut.ini")
+        disp = lambda n: " / ".join(n.split("/"))
+        try:
+            lines = open(ini, encoding="latin-1").read().split("\n"); sec = ""; hit = False
+            for i, line in enumerate(lines):
+                s = line.strip()
+                if s.startswith("["): sec = s.lower(); continue
+                m = re.match(r"(\s*Costume\s*=\s*)(.*?)\s*$", line) if sec == "[costume]" else None
+                if m and m.group(2) == disp(old): lines[i] = m.group(1) + disp(new); hit = True
+            if hit:
+                if game_running(): log("The game is running - it keeps the old kit name until you pick the kit again."); return
+                open(ini, "w", encoding="latin-1").write("\n".join(lines)); log("The game's picked kit follows the new name.")
+        except OSError: pass
+
+    def kit_rename(self):
+        if self._busy_note(): return
+        n = self.kit_var.get()
+        if not cm.is_kit(n): info(self.root, "Rename kit", "Pick a kit first."); return
+        old = n[len(cm.KIT_PREFIX):]; grp, _, nm = old.rpartition("/")
+        new = ask_text(self.root, "Rename kit", "New name for %s:" % old, nm)
+        if not new or new == nm or not self._check_name(new): return
+        self._kit_relocate(old, (grp + "/" if grp else "") + new)
+
+    def kit_move(self):
+        if self._busy_note(): return
+        n = self.kit_var.get()
+        if not cm.is_kit(n): info(self.root, "Move kit", "Pick a kit first."); return
+        old = n[len(cm.KIT_PREFIX):]; grp, _, nm = old.rpartition("/")
+        root = os.path.join(self.g.lib, "Kits")
+        groups = sorted((d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d)) and not d.startswith(("_", ".")) and d != grp), key=str.lower) if os.path.isdir(root) else []
+        g_ = choose_from(self.root, "Move kit", "Move %s to which group?" % old, groups + ["New group..."] + (["(no group)"] if grp else []))
+        if not g_: return
+        if g_ == "New group...":
+            g_ = ask_text(self.root, "New group", "Name of the group (like 616, MAX, Movies):")
+            if not g_ or not self._check_name(g_): return
+        self._kit_relocate(old, nm if g_ == "(no group)" else g_ + "/" + nm)
+
+    def share_library(self):
+        """the plugin finds the library through PunisherCostumes/library_path.txt (unless its ini names one) - keep it right"""
+        try:
+            lp = os.path.join(self.g.cdir, "library_path.txt")
+            cur = open(lp, encoding="utf-8").read().strip() if os.path.isfile(lp) else ""
+            if not same_folder(cur, self.g.lib):
+                os.makedirs(self.g.cdir, exist_ok=True); open(lp, "w", encoding="utf-8").write(self.g.lib)
+                log("The game now finds your library through %s" % lp)
+        except OSError as ex: log("library_path.txt: %s" % ex)
+        st = load_settings(); self._kits_seen = float(st.get("game_kits_seen", 0) or 0)
+        st["game_kits_seen"] = time.time(); save_settings(st)
+        self.sync_worn()
+
+    def sync_worn(self):
+        def worn():                                            # the worn hotspot skulls, made once per skull
+            try:
+                n = cm.sync_worn_skulls(self.g)
+                if n: log("In-game skulls: worn pictures made for %d skull(s) (Skulls/_worn)." % n)
+            except Exception as ex: log("worn skulls: %s" % ex)
+        threading.Thread(target=worn, daemon=True).start()
+
+    def build_shared(self, right):
+        s = ttk.LabelFrame(right, text=" In the game ", padding=10); s.pack(fill="x", pady=(12, 0))
+        ttk.Label(s, text="Pick your kit in the game:  Extended menu > Costume tab.").pack(anchor="w")
+        ttk.Label(s, text="The game reads this library directly - nothing to send, no Apply.\nNew or edited kits show after \"Reload costume files\" in that tab.", style="Dim.TLabel", justify="left").pack(anchor="w")
+        self.sh_stats, self.sh_new, self.sh_warn = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        ttk.Label(s, textvariable=self.sh_stats, wraplength=440, justify="left").pack(anchor="w", pady=(8, 0))
+        ttk.Label(s, textvariable=self.sh_new, style="Focus.TLabel", wraplength=440, justify="left").pack(anchor="w")
+        ttk.Label(s, textvariable=self.sh_warn, style="Warn.TLabel", wraplength=440, justify="left").pack(anchor="w")
+        bf = ttk.Frame(s); bf.pack(anchor="w", pady=(8, 0))
+        ttk.Button(bf, text="Clear game cache", command=self.clear_game_cache).pack(side="left")
+        ttk.Label(bf, text="  game files are never changed for this", style="Dim.TLabel").pack(side="left")
+        self.root.after(300, self.refresh_shared)
+
+    def game_cache_dir(self):
+        return os.path.join(self.plugin["dir"], "CostumeCache") if self.plugin else ""
+
+    def refresh_shared(self):
+        if not getattr(self, "shared", False) or not hasattr(self, "sh_stats"): return
+        kits = self.kit_names(); parts = cm.list_parts(self.g)
+        styles = sum(len(p["styles"]) for p in parts.values())
+        mb = folder_size(self.game_cache_dir()) / 1048576.0
+        self.sh_stats.set("Library: %d kits, %d part styles.   Game cache: %.0f MB (rebuilds itself)." % (len(kits), styles, mb))
+        made = [k for k in kits if k.split("/")[0] == "Made in game"]
+        new = []
+        for k in made:
+            try:
+                if os.path.getmtime(cm.kit_file(self.g, cm.KIT_PREFIX + k)) > getattr(self, "_kits_seen", 0): new.append(k.split("/", 1)[1])
+            except OSError: pass
+        self.sh_new.set(("New from the game: %s - under \"Made in game\"" % ", ".join(new)) if new else
+                        ("Made in the game: %d kit(s) under \"Made in game\"" % len(made) if made else ""))
+        warn = []
+        il = (self.plugin or {}).get("ini_library", "")
+        if il and not same_folder(il, self.g.lib):
+            warn.append("The game is set to ANOTHER library (ExtendedCut.ini [Costume] Library=%s). Empty that line to use this one." % il)
+        miss = []
+        for k in kits:
+            r = cm.load_kit(self.g, cm.KIT_PREFIX + k) or {}
+            for part, style in (r.get("parts") or {}).items():
+                if style and style != "Default" and style not in (parts.get(part) or {}).get("styles", {}):
+                    miss.append("%s: %s / %s" % (k, part, style))
+            sk = cm.kit_skull(self.g, r)
+            if sk and not os.path.isfile(sk): miss.append("%s: skull %s" % (k, r.get("skull")))
+        if miss:
+            warn.append("Missing in the library (the game uses its own there): " + "; ".join(miss[:3]) + (" and %d more" % (len(miss) - 3) if len(miss) > 3 else ""))
+        self.sh_warn.set("\n".join(warn))
+
+    def clear_game_cache(self):
+        d = self.game_cache_dir()
+        if not d or not os.path.isdir(d): info(self.root, "Game cache", "There is no game cache yet."); return
+        if game_running(): info(self.root, "Game cache", "Close the game first."); return
+        files = [os.path.join(d, f) for f in os.listdir(d) if f.lower().endswith(".dds")]
+        if not files or not ask(self.root, "Game cache", "Delete the game's %d converted costume pictures (%.0f MB)?\nThe game makes them again "
+                                "from your library when it needs them (the first load of each kit is a little slower)." % (len(files), folder_size(d) / 1048576.0)): return
+        n = 0
+        for f in files:
+            try: os.remove(f); n += 1
+            except OSError: pass
+        log("Game cache: %d picture(s) deleted." % n); self.refresh_shared()
 
     # ---- v0.5: per-level list on demand, kits, mixes
     def toggle_rows(self, show=None):
@@ -1931,6 +2516,7 @@ A kit only points at parts, a skull and a shirt background - no pictures are cop
             info(self.root, "Game is running", "Close The Punisher first."); return
         if not ask(self.root, "Back to original", "Set every mission, the skulls and the base layer to Default and apply?\nYour library is not touched."): return
         for v in self.vars.values(): v.set(cm.DEFAULT)
+        if hasattr(self, "gib_hd"): self.gib_hd.set(False)
         self.store_choices(); self.run_bg("Everything back to original", lambda: (cm.apply_all(self.g, dry=False), self.mark_applied()))
 
 
@@ -2007,9 +2593,9 @@ A kit only points at parts, a skull and a shirt background - no pictures are cop
         self.new_costume()
 
     # ---- v0.4: right stick moves a pointer, RT (or R3) clicks where it points - for everything the D-pad cannot reach
-    def cursor_step(self, L, ctrl, cur, prev):
-        rx, ry = L.SDL_GameControllerGetAxis(ctrl, 2) / 32767.0, L.SDL_GameControllerGetAxis(ctrl, 3) / 32767.0
-        rt = L.SDL_GameControllerGetAxis(ctrl, 5) > 16000
+    def cursor_step(self, ax, cur, prev):                     # v1.3: ax = the axes of all controllers together
+        rx, ry = ax[2] / 32767.0, ax[3] / 32767.0
+        rt = ax[5] > 16000
         if not hasattr(self, "_cx"):
             self._cx, self._cy = self.root.winfo_pointerxy(); self._rt = False; self._lastclick = 0
         mag = (rx * rx + ry * ry) ** 0.5
@@ -2092,7 +2678,10 @@ A kit only points at parts, a skull and a shirt background - no pictures are cop
             if b == P.Y: grab.type(" "); return
             if b == P.X: grab.toggle_shift(); return
             if b == P.START: grab.done(); return
-            if b in (P.LB, P.RB, P.LT, P.RT, P.BACK): return      # LT is held for capitals (hold_caps)
+            if b in (P.LB, P.RB): grab.move(-1 if b == P.LB else 1); return      # v1.1: the text cursor
+            if b in dirs: grab.nav(dirs[b]); return                               # v1.1: over the keys
+            if b == P.A: grab.press(); return
+            if b in (P.LT, P.RT, P.BACK): return      # LT is held for capitals (hold_caps)
         if b == P.BACK and grab is None:
             self.show_help(); return
         if b == P.B:
@@ -2326,6 +2915,103 @@ A kit only points at parts, a skull and a shirt background - no pictures are cop
             if isinstance(v, str) and (v == old or v.startswith(old + " / ")):
                 self.g.state[k] = cm.DEFAULT if new is None else new + v[len(old):]; changed += 1
         if changed: self.g.save(); log("  %d mission choice(s) updated" % changed)
+
+    # ------------------------------------------------------------ v1.6.3: Setup check (user: people get confused setting up)
+    def _setup_items(self):
+        """[(name, state, text, [(button, fn)])] - state "ok" / "missing" (needed) / "optional" """
+        lib = self.g.lib; items = []
+        def pngs(d):
+            n = 0
+            for dp, dn, fs in os.walk(d):
+                dn[:] = [x for x in dn if not x.startswith(("_", "."))]
+                n += sum(1 for f in fs if f.lower().endswith(".png"))
+            return n
+        items.append(("Game folder", "ok" if has_pun(self.game_dir) else "missing",
+                      self.game_dir if has_pun(self.game_dir) else "pun.exe is not in %s" % self.game_dir,
+                      [("Change...", self.change_game)]))
+        pi = self.plugin
+        if pi:
+            v = "v%d.%d" % pi["version"] if pi["version"] else "found (start the game once so it writes its log)"
+            items.append(("Extended Cut", "ok", "%s - the game's Costume tab (F2) reads your library%s" % (v, "" if self.shared else " (old version: use Send changes)"), []))
+        else:
+            items.append(("Extended Cut", "optional", "Not installed. The launcher still works (Apply), but the in-game Costume tab "
+                          "needs The Punisher: Extended Cut (Nexus Mods).", []))
+        ok = os.path.isdir(lib)
+        items.append(("Costume Library", "ok" if ok else "missing", lib if ok else "Folder missing: %s" % lib,
+                      [("Open", lambda: self._open_folder(lib)), ("Change...", self.change_library)]))
+        n = pngs(os.path.join(lib, "Shirt Backgrounds"))
+        items.append(("Shirt backgrounds", "ok" if n else "missing",
+                      "%d picture(s)" % n if n else "None yet - the shirt the skull is printed on. They come with the templates mod "
+                      "(Nexus Mods): unpack it, then 'Add a whole folder'.",
+                      [("Add a whole folder...", self.ps_add_folder), ("Add one...", self.ps_add_background)]))
+        n = pngs(os.path.join(lib, "Skulls"))
+        items.append(("Skulls", "ok" if n else "missing",
+                      "%d skull(s)" % n if n else "None yet - add a skull picture (PNG, transparent background).",
+                      [("Add a skull...", self.ps_add_skull)]))
+        pd = os.path.join(lib, "Parts"); n = 0
+        try: n = sum(1 for d in os.listdir(pd) if not d.startswith(("_", ".")) and pngs(os.path.join(pd, d)))
+        except OSError: pass
+        items.append(("Outfit parts", "ok" if n else "optional",
+                      "%d part folder(s) with pictures" % n if n else "None yet (optional) - sleeves, pants, gloves... from the "
+                      "templates mod or the PC-exclusive T-shirts of your game.",
+                      [("Add a whole folder...", self.ps_add_folder), ("PC-exclusive T-shirts", self.ps_add_pc_exclusives)]))
+        n = len(self._kit_recipes())
+        items.append(("Kits", "ok" if n else "optional",
+                      "%d kit(s)" % n if n else "None yet - build one: tab Parts & Skulls -> Kit builder (right side) -> Save kit.",
+                      [("Go there", lambda: self.nb.select(self.tab_parts))]))
+        return items
+
+    def _open_folder(self, d):
+        try: subprocess.Popen(["xdg-open", d] if os.name != "nt" else ["explorer", d])
+        except Exception as ex: log("could not open the folder: %s" % ex)
+
+    def setup_needed(self):
+        return any(s == "missing" for _, s, _, _ in self._setup_items())
+
+    def setup_check(self, auto=False):
+        """v1.6.3: one panel that says what is set up and what is missing, with a button to fix each line.
+        Opens by itself at start ONLY when something needed is missing (and not switched off); always from the top bar."""
+        d = Overlay(self.root); d.withdraw(); d.title("Setup check"); d.configure(background=PAL["bg"])
+        body = ttk.Frame(d, padding=(18, 10, 18, 6)); body.pack(fill="both", expand=True)
+        col = {"ok": PAL.get("accent", "#4a8bff"), "missing": PAL.get("warn", "#ff8a65"), "optional": PAL.get("dim", "#999999")}
+        mark = {"ok": "OK", "missing": "MISSING", "optional": "optional"}
+        first = [None]
+        def fill():
+            for w in body.winfo_children(): w.destroy()
+            items = self._setup_items(); first[0] = None
+            miss = sum(1 for _, s, _, _ in items if s == "missing")
+            ttk.Label(body, text="Everything needed is set up." if not miss else
+                      "%d thing(s) still needed - use the buttons on the right." % miss, wraplength=760).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 8))
+            for r, (name, st, text, btns) in enumerate(items, 1):
+                tk.Label(body, text=mark[st], fg=col[st], bg=PAL["bg"], font=("TkDefaultFont", 10, "bold"), width=9, anchor="w").grid(row=r, column=0, sticky="nw", pady=3)
+                ttk.Label(body, text=name, font=("TkDefaultFont", 10, "bold")).grid(row=r, column=1, sticky="nw", padx=(0, 10), pady=3)
+                ttk.Label(body, text=text, wraplength=430, justify="left").grid(row=r, column=2, sticky="nw", pady=3)
+                bf = ttk.Frame(body); bf.grid(row=r, column=3, sticky="ne", padx=(10, 0), pady=1)
+                for bt, fn in (btns if st != "ok" or name in ("Costume Library", "Game folder") else []):
+                    b = ttk.Button(bf, text=bt, style="Accent.TButton" if st == "missing" else "TButton", command=lambda fn=fn: run(fn))
+                    b.pack(side="left", padx=2)
+                    if st == "missing" and first[0] is None: first[0] = b
+        def run(fn):
+            d.grab_release(); d.place_forget()
+            try: fn()
+            finally:
+                if d.winfo_exists():
+                    d.deiconify(); d.grab_set(); fill(); (first[0] or close_b).focus_set()
+        foot = ttk.Frame(d, padding=(18, 4, 18, 14)); foot.pack(fill="x")
+        show = tk.BooleanVar(value=not self.settings.get("setup_check_off", False))
+        def keep():
+            st = load_settings(); st["setup_check_off"] = not show.get(); save_settings(st); self.settings["setup_check_off"] = not show.get()
+        ttk.Checkbutton(foot, text="Open this at start when something is missing", variable=show, command=keep).pack(side="left")
+        close_b = ttk.Button(foot, text="Close", command=d.destroy); close_b.pack(side="right")
+        d.bind("<Escape>", lambda e: d.destroy())
+        fill(); d.deiconify(); d.grab_set(); (first[0] or close_b).focus_set()
+        if auto: log("Setup check: something needed is missing - opened the Setup check (top bar button 'Setup check')")
+
+    def setup_check_auto(self):
+        if self.play or self.settings.get("setup_check_off", False) or self.root.grab_current() is not None: return
+        try:
+            if self.setup_needed(): self.setup_check(auto=True)
+        except Exception as ex: log("Setup check failed: %s" % ex)
 
     def report_duplicates(self):
         # v0.9.20 (review): this decodes every library picture - in the background now (it froze the window for

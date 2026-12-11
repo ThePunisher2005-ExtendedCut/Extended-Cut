@@ -175,6 +175,7 @@ struct LibKit {
     std::string skull, shirt;                 // Skulls\ file, Shirt Backgrounds\ file
     double fit[8] = { 0.13, 0.83, 0.19, 0.55, 0.90, 1.0, 1.0, 0.0 };   // x0 x1 top aspect bottom extend fabric straighten
     bool hasFit = false;
+    int coatLen = -1;                         // v1.157: "coat_length" 0-4 (Retail / Mid-thigh / Jacket / Short jacket / 2004 Beta), -1 = not set
 };
 static const char* kFitKeys[8] = { "x0", "x1", "top", "aspect", "bottom", "extend", "fabric", "straighten" };
 static std::string g_libDir;                  // ...\Costume Library ("" = none: old Costumes\ folders)
@@ -273,6 +274,7 @@ static void LibScanKits(const std::string& dir, const std::string& rel)
             k.hasFit = true;
             for (int i = 0; i < 8; ++i) k.fit[i] = fit->num(kFitKeys[i], k.fit[i]);
         }
+        { double c = j.num("coat_length", -1); k.coatLen = c >= 0 && c <= 4 ? (int)c : -1; }   // v1.157
         g_libKits.push_back(std::move(k));
     }
     for (auto& d : dirs) if (d[0] != '_') LibScanKits(LibJoin(dir, d), rel.empty() ? d : rel + "/" + d);
@@ -318,10 +320,11 @@ static int LibStyleIndex(const LibPart& p, const std::string& style)
 // ---------------------------------------------------------------- Mix parts (the in-game overrides on top of the picked kit)
 static const int kMixMax = 16;
 int g_mixSel[kMixMax] = {};                   // per g_libParts index: 0 = the kit's, k = style k-1, styles+1 = None (part removed)
+int g_mixCoat = 0;                            // v1.157: Mix parts "Coat length": 0 = the kit's, 1-5 = Retail .. 2004 Beta
 int g_mixSkull = 0, g_mixShirt = 0;           // 0 = the kit's; skull: k = g_libSkulls[k-1], last+1 = no skull; shirt: k = g_libShirts[k-1]
 static char g_mixLabel[kMixMax][48];
-static int MixChanged() { int n = (g_mixSkull != 0) + (g_mixShirt != 0); for (int i = 0; i < kMixMax; ++i) n += g_mixSel[i] != 0; return n; }
-static void MixReset() { memset(g_mixSel, 0, sizeof(g_mixSel)); g_mixSkull = g_mixShirt = 0; }
+static int MixChanged() { int n = (g_mixSkull != 0) + (g_mixShirt != 0) + (g_mixCoat != 0); for (int i = 0; i < kMixMax; ++i) n += g_mixSel[i] != 0; return n; }
+static void MixReset() { memset(g_mixSel, 0, sizeof(g_mixSel)); g_mixSkull = g_mixShirt = g_mixCoat = 0; }
 
 // ---------------------------------------------------------------- texture sources of one choice
 enum { SRC_FILE, SRC_SHIRT, SRC_SKULL, SRC_SKULL_ORANGE, SRC_SKULL_METERS };

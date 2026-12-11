@@ -479,9 +479,12 @@ class Game:
                 for dp, dn, fs in os.walk(d):
                     if any(f.lower() != "readme.txt" for f in fs): return True
                 return False
-            if os.path.isdir(own) and not (os.path.isdir(self.lib) and has_content(self.lib)):
+            # v1.6.2 (demo set-up): also when the zip's folder is missing (unpacked without it / deleted) - make it,
+            # instead of quietly using <game>/PunisherCostumes/costumes
+            if not (os.path.isdir(self.lib) and has_content(self.lib)):
                 self.lib = own
                 try:
+                    os.makedirs(own, exist_ok=True)
                     os.makedirs(self.cdir, exist_ok=True)
                     open(lp, "w", encoding="utf-8").write(own)
                 except OSError: pass
@@ -704,6 +707,31 @@ TARGETS = [                       # (archive, bank, texture, original size, how 
 ]
 
 
+# v1.4 (Nov 28 2026): HD gib sprites - the flying blood chunks (bld.vbm, 9 frames) and brain pieces (brain.vbm, 10 frames)
+# in mini.vpp always_loaded.ceg are 16x16 flipbooks; this writes 64x64 versions (our own drawn frames, gib_sprites_hd.png
+# next to this file: row 0 brain, row 1 bld). Off = the originals come back (undo data, like every texture here).
+GIBHD_KEY = "@gibhd"
+GIB_SPRITES = [("brain.vbm", 0, 10), ("bld.vbm", 1, 9)]      # (texture, row in the strip, frames)
+GIB_ORIG = (16, 16)
+
+
+def gib_hd_on(g):
+    return g.state.get(GIBHD_KEY) == "on"
+
+
+def gib_hd_data():
+    """{texture: (64, 64, all frames as DXT5)} from gib_sprites_hd.png, or {} when the picture is missing"""
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gib_sprites_hd.png")
+    if not os.path.isfile(p):
+        say("  note: gib_sprites_hd.png is missing next to the launcher - HD gib sprites skipped"); return {}
+    need_pillow(); from PIL import Image
+    strip = Image.open(p).convert("RGBA"); out = {}
+    for tex, row, frames in GIB_SPRITES:
+        data = b"".join(dxt5_bytes(strip.crop((i * 64, row * 64, i * 64 + 64, row * 64 + 64)), 64, 64) for i in range(frames))
+        out[tex] = (64, 64, data)
+    return out
+
+
 def decal_rgba(path):
     need_pillow(); from PIL import Image
     im = Image.open(path).convert("RGBA"); a = im.getchannel("A"); mx = max(1, a.getextrema()[1]); a = a.point(lambda v: min(255, v * 255 // mx))
@@ -814,6 +842,10 @@ def worn_skulls(g, path):
     """v0.4.25: (worn white path, worn orange path) for a skull picture, cached in mix_cache; None if skull_wear fails"""
     try:
         import skull_wear
+        alt = os.path.join(g.lib, "Default HD", "in-game skull")        # v1.2: also the Default HD in the chosen library
+        if not os.path.isdir(skull_wear.HD) and os.path.isdir(alt):
+            skull_wear.HD = alt; skull_wear.WHITE_HD = os.path.join(alt, os.path.basename(skull_wear.WHITE_HD))
+            skull_wear.ORANGE_HD = os.path.join(alt, os.path.basename(skull_wear.ORANGE_HD))
         key = hashlib.sha1(("%s|%s|wear3e" % (path, os.path.getmtime(path))).encode()).hexdigest()[:16]
         cdir = os.path.join(g.cdir, "mix_cache"); os.makedirs(cdir, exist_ok=True)
         pw, po = os.path.join(cdir, "worn_%s_w.png" % key), os.path.join(cdir, "worn_%s_o.png" % key)
@@ -849,12 +881,19 @@ def apply_global(g, dry=False):
                         say("  hotspot skulls: worn (white + exact orange) from %s" % os.path.basename(srcs["skull.tga"])[:34])
                 say("  in-game skulls: white skull <- %s ; orange (environmental) skull <- %s" % (os.path.basename(srcs["skull.tga"])[:34] if srcs.get("skull.tga") else "(original)", os.path.basename(srcs["skull_orng.tga"])[:34] if srcs.get("skull_orng.tga") else "(original)"))
     total = files = 0
+    gib = gib_hd_data() if gib_hd_on(g) else {}
     for stem in ("mini", "misc"):
         if stem not in g.archives:
             if skull_w is not None or skull_o is not None: say("  note: %s.vpp not found in the game folder - skipped" % stem)
             continue
         def want_for_bank(bank, cur, undo, stem=stem):
             out = {}
+            if stem == "mini" and bank.lower() == "always_loaded.ceg":
+                for tex, val in gib.items():                   # v1.4: HD gib sprites
+                    if tex not in cur: continue
+                    o = undo.get(bank + "|" + tex)
+                    if ((o["w"], o["h"]) if o else cur[tex][:2]) != GIB_ORIG: continue      # not the texture I expect
+                    out[tex] = val
             for s_, b_, tex, dims, how in TARGETS:
                 skull = skull_o if how == "orange" else skull_w
                 if how == "white" and s_ == "mini" and skull_hot is not None: skull = skull_hot    # v0.4.25: hotspot / enemy icon
@@ -867,7 +906,8 @@ def apply_global(g, dry=False):
                 if r: out[tex] = r
             return out
         n = apply_core(g, stem, want_for_bank, dry)
-        if n: total += n; files += 1; say("  %s %-12s (%s) -> %s: %d textures" % ("would change" if dry else "changed", stem, GLOBAL_LABEL, name, n))
+        if n: total += n; files += 1; say("  %s %-12s (%s -> %s%s): %d textures" % ("would change" if dry else "changed", stem, GLOBAL_LABEL, name,
+                                                                                   ", HD gib sprites " + ("on" if gib else "off") if stem == "mini" else "", n))
     return total, files
 
 
@@ -1327,7 +1367,43 @@ def coat_tone(g, png):
         say("  coat print tone: %s - the coat gets the T-shirt picture" % ex); return png
 
 def kit_skull(g, r):
-    return os.path.join(g.lib, "Skulls", *r["skull"].split("/")) if r.get("skull") else None
+    if not r.get("skull"): return None
+    p = os.path.join(g.lib, "Skulls", *r["skull"].split("/"))
+    if not os.path.isfile(p):                  # v1.2: a kit saved in the game (plugin v1.58 - v1.61) names the file only
+        p = find_skull(g, r["skull"]) or p
+    return p
+
+
+def find_skull(g, name):
+    """v1.2: a skull picture anywhere under Skulls by its file name (groups ignored); None if not there"""
+    want = os.path.basename(str(name).replace("\\", "/")).lower()
+    for dp, dn, fs in os.walk(os.path.join(g.lib, "Skulls")):
+        dn[:] = sorted(d for d in dn if not d.startswith(("_", ".")))
+        for f in fs:
+            if f.lower() == want: return os.path.join(dp, f)
+    return None
+
+
+def sync_worn_skulls(g):
+    """v1.2: Skulls/_worn/<name>.png + <name>.orange.png for every skull in the library - the Extended Cut plugin
+    (v1.58+) shows them as the worn hotspot skulls in the game (without them it uses the clean skull). Only new or
+    changed skulls are made; returns how many"""
+    root = os.path.join(g.lib, "Skulls"); out = os.path.join(root, "_worn"); n = 0
+    if not WORN_SKULLS or not os.path.isdir(root): return 0
+    for dp, dn, fs in os.walk(root):
+        dn[:] = [d for d in dn if not d.startswith(("_", "."))]
+        for f in fs:
+            if not f.lower().endswith(IMG): continue
+            src = os.path.join(dp, f); stem = os.path.splitext(f)[0]
+            w, o = os.path.join(out, stem + ".png"), os.path.join(out, stem + ".orange.png")
+            try:
+                mt = os.path.getmtime(src)
+                if all(os.path.isfile(x) and os.path.getmtime(x) >= mt for x in (w, o)): continue
+                r = worn_skulls(g, src)
+                if not r: break                         # same reason for every skull (no Default HD skull) - say it once
+                os.makedirs(out, exist_ok=True); shutil.copyfile(r[0], w); shutil.copyfile(r[1], o); n += 1
+            except OSError as ex: say("  worn skull for %s: %s" % (f, ex))
+    return n
 
 def kit_textures(g, name, base_tex):
     r = load_kit(g, name)
@@ -1859,6 +1935,38 @@ def show_originals(g, text, outdir=None):
     say("%d original(s) found. Sizes: %s" % (n, ", ".join("%dx%d in %d archive(s)" % (w, h, c) for (w, h), c in sorted(sizes.items())) or "-"))
 
 
+def _lock_owner_alive(lk):
+    """Nov 26 (user, Deck: "Another Costume Launcher is applying..." with none running): is the launcher that wrote
+    apply.lock (its process id is inside) still running? Unknown = treat as running (the 1 hour rule still clears it)."""
+    try:
+        pid = int(open(lk).read().strip() or 0)
+    except (OSError, ValueError):
+        return True
+    if pid <= 0:
+        return True
+    if pid == os.getpid():
+        return False                                    # our own leftover (a crashed earlier Apply in this run)
+    if os.name == "nt":                                 # os.kill would END the process on Windows - ask instead
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(0x1000, False, pid)     # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return k32.GetLastError() == 5          # access denied = it exists
+            code = ctypes.c_ulong(0)
+            ok = k32.GetExitCodeProcess(h, ctypes.byref(code)); k32.CloseHandle(h)
+            return bool(ok) and code.value == 259       # STILL_ACTIVE
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)                                 # Linux / Deck: signal 0 only checks
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+
+
 def apply_all(g, dry=False):
     """v0.9.20 (review): one Apply at a time per game - two launchers at once could corrupt a level file"""
     if dry:
@@ -1866,7 +1974,8 @@ def apply_all(g, dry=False):
     lk = os.path.join(g.cdir, "apply.lock")
     os.makedirs(g.cdir, exist_ok=True)
     try:
-        if os.path.isfile(lk) and time.time() - os.path.getmtime(lk) > 3600: os.remove(lk)   # left by a crash
+        if os.path.isfile(lk) and (time.time() - os.path.getmtime(lk) > 3600 or not _lock_owner_alive(lk)):
+            os.remove(lk)       # left by a crash / a closed launcher (Nov 26: the lock's launcher is gone -> clear it now)
     except OSError: pass
     try:
         fd = os.open(lk, os.O_CREAT | os.O_EXCL | os.O_WRONLY); os.write(fd, str(os.getpid()).encode()); os.close(fd)

@@ -41,6 +41,10 @@ call "%VSDIR%\VC\Auxiliary\Build\vcvarsall.bat" x86 >nul 2>nul || exit /b 1
 if not exist "%OUT%" mkdir "%OUT%"
 if not exist "%OBJ%" mkdir "%OBJ%"
 
+rem --- v1.168: embed ExtendedCut_defaults.ini (defaults_ini.h) -----------------
+python "%~dp0make_defaults_h.py" || py "%~dp0make_defaults_h.py"
+if not exist "%~dp0defaults_ini.h" ( echo ERROR: defaults_ini.h missing - needs Python & goto :fail )
+
 rem --- compile ----------------------------------------------------------------
 cl /c /nologo /I"%SDL3_DIR%\include" /Zi /W3 /WX- /diagnostics:column /sdl /O2 /Oi /Oy- /GL ^
    /D WIN32 /D NDEBUG /D PUNISHERPAD_EXPORTS /D _WINDOWS /D _USRDLL /D _WINDLL /D _UNICODE /D UNICODE %DEFS% ^

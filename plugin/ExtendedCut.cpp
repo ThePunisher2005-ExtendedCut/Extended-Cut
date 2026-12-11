@@ -11,6 +11,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <tlhelp32.h>   // v1.169: renderer log
 #include <SDL3/SDL.h>
 #include <cmath>
 #include <cstdio>
@@ -22,6 +23,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include "defaults_ini.h"      // v1.168: kDefaultsIni = ExtendedCut_defaults.ini, built in
 #include "ec_image.h"         // v1.58: PNG / resize / DXT5 for the costume library
 
 // ---------------------------------------------------------------- logging
@@ -177,6 +179,10 @@ static void LoadConfig()
     // defaults for menus if the ini has no [Menu] section
     if (g_cfg.menuMap[P_SOUTH].kind == T_NONE) { g_cfg.menuMap[P_SOUTH].kind = T_KEY; g_cfg.menuMap[P_SOUTH].value = VK_RETURN; }
     if (g_cfg.menuMap[P_EAST].kind  == T_NONE) { g_cfg.menuMap[P_EAST].kind  = T_KEY; g_cfg.menuMap[P_EAST].value  = VK_ESCAPE; }
+    // v1.80 (user, Nov 25: Extras -> Concept Art / Flashbacks could not change page on the pad): the galleries page with
+    // PGDN / PGUP only, and no button sent them. LB = previous page, RB = next page in menus unless [Menu] says otherwise.
+    if (g_cfg.menuMap[P_LB].kind == T_NONE) { g_cfg.menuMap[P_LB].kind = T_KEY; g_cfg.menuMap[P_LB].value = VK_PRIOR; }
+    if (g_cfg.menuMap[P_RB].kind == T_NONE) { g_cfg.menuMap[P_RB].kind = T_KEY; g_cfg.menuMap[P_RB].value = VK_NEXT; }
     auto F = [&](const char* k, float def) {
         GetPrivateProfileStringA("Settings", k, "", buf, sizeof(buf), ini);
         return buf[0] ? (float)atof(buf) : def;
@@ -369,6 +375,7 @@ static bool PhotoKey(int vk)
 }
 static void  PhotoFrame();
 static void  HudToggleFrame();
+static void  CoatLiveTick();          // v1.156
 // v0.42: Display page - resolution for the next start (written to the widescreen fix's ini)
 struct ResChoice { const char* name; int w, h; };
 static const ResChoice kRes[] = { { "Leave as is", 0, 0 }, { "Auto (screen size)", -1, -1 }, { "1280x720", 1280, 720 },
@@ -481,6 +488,7 @@ static void WalkKeyTick()
 static void BcIconRefresh();   // v0.90 (black Colt HUD pictures)
 static void PadUpdate()
 {
+    __try { CoatLiveTick(); } __except (1) {}   // v1.156: Coat length changes at once
     if (!g_sdlReady) {
         SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
         g_sdlReady = true;
@@ -662,34 +670,40 @@ static void LogPairPlacement(const char* why)
 }
 static float g_photoRot[9];
 static float g_photoPos[3], g_photoYaw = 0, g_photoPitch = 0;
-// v1.64: TRUE freeze. The game's world update 0x45E080 starts with "call 0x461CC0" (is paused): Hook_SimPaused says
-// "paused" while photo mode is frozen (after running the camera update 0x406C90 itself), so the world stops dead with no
-// menu and no dim. Clocks held like the pause (0x524D20 / 0x525B30). Frame step: D-pad right / "." = one world update,
-// held > 0.4 s = keeps playing. [Photo] Freeze=1 (0 = the old slow motion).
+// v1.64: TRUE freeze (user: the x1000 slow motion makes ragdolls float and shoot up into the sky - the physics
+// solver divides by the tiny time step). The game's frame 0x45E5D0 runs the whole world update 0x45E080 ("Other
+// Simulation": AI, physics, particles, animation, camera 0x406C90) only when not paused, and keeps rendering; the
+// pause screen's dim is only its picture pause_bg.tga (0x461D50). 0x45E080 starts with "call 0x461CC0" (is paused):
+// that call goes to Hook_SimPaused, which says "paused" while photo mode is frozen - after running the camera update
+// itself - so the world stops dead (bodies mid-fall, blood in the air) with no menu and no dim. The game clocks are
+// held like the pause does (0x524D20 / 0x525B30 inc the counters 0x9454A0 / 0xBC5D90). Frame step: D-pad right / "."
+// runs ONE world update; held > 0.4 s it keeps running (normal speed). [Photo] Freeze=1 (0 = the old slow motion).
 static int   g_photoTrueFreeze = 1;
 static int   g_photoStepFrames = 0;
 static bool  g_photoClocksHeld = false;
 static bool  g_photoFreeze = true;
-// v1.148: sound effects and voices pause while frozen (the pause screen's own call 0x53A810(1, -1), counted).
-// v1.149: they play while D-pad right / "." is held. [Photo] PauseSounds=1.
+// v1.148 (user, Dec 5: sound effects and voices kept playing in photo mode): while the world is frozen the game's own
+// sound pause is on - 0x53A810(1, -1), the call the pause screen makes (0x461BFC; counted, so the real pause on top
+// of photo mode nests: [0xE60874]). Off again with 0x53A810(0, -1). [Photo] PauseSounds=1.
 static int   g_photoPauseSounds = 1;
 static bool  g_photoSoundsHeld = false;
-static bool  g_photoStepHeld = false;
+static bool  g_photoStepHeld = false;      // v1.149: D-pad right / "." held = the world steps or plays -> sounds play too
 static void PhotoPauseSounds(bool on)
 {
     if (on && (!g_photoPauseSounds || g_photoStepHeld)) on = false;
     if (on == g_photoSoundsHeld) return;
     __try { ((void (__cdecl*)(char, int))0x53A810)(on ? 1 : 0, -1); g_photoSoundsHeld = on; } __except (1) {}
 }
+
 static void PhotoHoldClocks(bool on)
 {
-    if (on == g_photoClocksHeld) { PhotoPauseSounds(on); return; }
+    if (on == g_photoClocksHeld) { PhotoPauseSounds(on); return; }   // v1.148: also follows the menu option at once
     __try {
         if (on) { ((void (__cdecl*)())0x524D20)(); ((void (__cdecl*)())0x525B30)(); }
         else    { ((void (__cdecl*)())0x524D30)(); ((void (__cdecl*)())0x525B40)(); }
         g_photoClocksHeld = on;
     } __except (1) {}
-    PhotoPauseSounds(on);
+    PhotoPauseSounds(on);                                       // v1.148
 }
 static char __cdecl Hook_SimPaused()
 {
@@ -700,6 +714,11 @@ static char __cdecl Hook_SimPaused()
     return 1;
 }
 static DWORD g_photoEnt = 0;            // v1.19: the player entity when photo mode started (a new one = level restarted)
+// v1.165 (user: Restart checkpoint in photo mode = Frank floats until photo mode is left): a checkpoint restart keeps
+// the SAME player entity, so the check above missed it. Every level / checkpoint load sets up the player's outfit
+// (0x495A4A, our OutfitPick) - it counts loads; photo mode ends when the count changes.
+static volatile LONG g_playerLoads = 0;
+static LONG g_photoLoads = 0;
 // v0.49 camera tool (altar camera): X = save the camera to the log, D-pad up / down = lens zoom (FOV).
 // FOV: global float 0x61F930 (set from the scene's +0x214, 60.0), copied to the camera block 0x67AEFC at 0x406E63.
 // v0.49.1: the FOV the camera USES is camera +0x214 = 0x67AD64 (0x40741F blends 0x67AEFC -> 0x67AF00 into it);
@@ -708,6 +727,7 @@ static DWORD g_photoEnt = 0;            // v1.19: the player entity when photo m
 static float g_photoFov = 60.0f, g_photoFovSaved = 60.0f, g_photoFovSaved2 = 60.0f;
 static bool  g_photoFovChanged = false;
 static int   g_photoSaves = 0, g_photoOverrides = 0;
+static void LogQkPlacement(const float* cam, const float* fwd);   // v1.118
 // v0.49.2: photo mode options ([Photo] in the ini, Developer page)
 static float g_photoMoveSpeed = 1.2f, g_photoTurnSpeed = 1.0f;
 static int   g_photoInvertY = 0;
@@ -778,7 +798,7 @@ static void PhotoEnter()
         g_photoPitch = asinf(fmaxf(-1.0f, fminf(1.0f, rot[7])));
         PhotoPatchApply(true);
         PhotoReticle(true);                   // v0.87
-        g_photo = true; g_photoFreeze = true; g_photoEnt = *(volatile DWORD*)0x6B70FC;
+        g_photo = true; g_photoFreeze = true; g_photoEnt = *(volatile DWORD*)0x6B70FC; g_photoLoads = g_playerLoads;
         g_phMx = g_phMy = g_phMw = 0; EcHookWindow();       // v1.21: keyboard / mouse camera
         Log("photo mode on (camera %.2f %.2f %.2f, rot f %.2f %.2f %.2f, FOV %.1f / %.1f, %s)", g_photoPos[0], g_photoPos[1], g_photoPos[2],
             rot[6], rot[7], rot[8], g_photoFovSaved, g_photoFovSaved2, InterrogationActiveForPhoto() ? "during an interrogation" : "not interrogating");
@@ -797,6 +817,155 @@ static void PhotoApplyNow()
         if (g_photoFovChanged) *(volatile float*)0x67AD64 = g_photoFov;
     } __except (1) {}
 }
+// v1.127: CUSTOM INTERROGATION CAMERAS (user, Nov 29: the prison noose has ONE level camera in every build - a close-up
+// on Frank; the author picks a new angle for Uncut / Extended Cut, Retail keeps the game's). The running environment
+// interrogation = group record [0x7D112C] (set at 0x4CDF69 from the level's list 0x7E2DC0); record +0 = ordinal,
+// name = 0x7DD5D8 + ordinal * 0xE1 (lookup 0x4D1450, count = signed byte 0x7DD5D0). Saved in ExtendedCut_cameras.ini:
+// [<group name>] Camera = pos x y z, rows right / up / forward (9), player x y z at the save. While that group runs and
+// the player is within 5 m of the saved spot, the camera is written after the game's camera update (like photo mode).
+// Photo mode during the interrogation: X (Enter) = save this angle for it, hold Back (Delete) 1 s = remove it.
+// [Settings] CustomInterrogationCameras (presets: Retail 0, Uncut 1, Extended Cut 1).
+static int g_envCams = 1;
+struct EnvCam { char group[64]; float pos[3], rot[9], pl[3]; int mode; bool builtin, off; };   // v1.129: mode = camera mode at the save (-1 = any but follow)
+static EnvCam g_envCam[48]; static int g_envCamN = -1;
+// v1.130: Extended Cut's own angles, built in (user, Nov 29: only the noose gets one - "it was never shown uncensored").
+// The player's own saves in ExtendedCut_cameras.ini win over these (personal, never shipped); "Camera=off" there turns
+// a built-in one off (hold Back in photo mode).
+static const EnvCam kBuiltinCams[] = {
+    // the noose runs as "int analog choke" (Deck 1.130 log); the spot (Frank at the hotspot) tells it apart. User's angle,
+    // Deck Nov 29 (1.130 save, camera mode 5).
+    { "int analog choke", { 76.7845f, 4.7880f, 35.7869f }, { 0.20226f, 0.00000f, 0.97933f,  -0.11578f, 0.99299f, 0.02391f,  -0.97246f, -0.11822f, 0.20084f },
+      { 69.621f, 2.510f, 37.348f }, 5, true, false },
+};
+static bool EnvCamHasBuiltin(const char* grp)
+{
+    for (const EnvCam& b : kBuiltinCams) if (!_stricmp(b.group, grp)) return true;
+    return false;
+}
+static void EnvCamPath(char* p) { snprintf(p, MAX_PATH, "%s\\ExtendedCut_cameras.ini", g_dir); }
+static void EnvCamLoad()
+{
+    g_envCamN = 0;
+    char path[MAX_PATH]; EnvCamPath(path);
+    static char names[8192]; DWORD n = GetPrivateProfileSectionNamesA(names, sizeof(names), path);
+    int own = 0;
+    for (const char* s = names; n && *s && g_envCamN < 32; s += strlen(s) + 1) {
+        char v[512]; GetPrivateProfileStringA(s, "Camera", "", v, sizeof(v), path);
+        EnvCam& c = g_envCam[g_envCamN];
+        memset(&c, 0, sizeof(c));
+        if (!_strnicmp(v, "off", 3)) {          // v1.130: a built-in angle turned off by the player
+            strncpy(c.group, s, sizeof(c.group) - 1); c.mode = -1; c.off = true; ++g_envCamN; ++own; continue;
+        }
+        float* f[15] = { &c.pos[0], &c.pos[1], &c.pos[2], &c.rot[0], &c.rot[1], &c.rot[2], &c.rot[3], &c.rot[4], &c.rot[5],
+                         &c.rot[6], &c.rot[7], &c.rot[8], &c.pl[0], &c.pl[1], &c.pl[2] };
+        c.mode = -1;
+        if (sscanf(v, "%f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %d", f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8],
+                   f[9], f[10], f[11], f[12], f[13], f[14], &c.mode) < 15) continue;
+        strncpy(c.group, s, sizeof(c.group) - 1); c.group[sizeof(c.group) - 1] = 0;
+        ++g_envCamN; ++own;
+    }
+    for (const EnvCam& b : kBuiltinCams) if (g_envCamN < 48) g_envCam[g_envCamN++] = b;   // after the player's own: those win
+    Log("interrogation cameras: %d own angle(s) in ExtendedCut_cameras.ini + %d built in", own, (int)(sizeof(kBuiltinCams) / sizeof(kBuiltinCams[0])));
+}
+// v1.128 (Deck 1.127: no "started" line - [0x7D112C] stays 0 during the noose, it is the PROP quick-kill group): an
+// interrogation = player [0x6B70FC] +0x1614 = index into the level's group list 0x7E2DC0 (count 0x7E2E14), set at
+// 0x4D8961 together with [0x7E2DBC] = that record, -1 when none (0x4D1F90).
+static DWORD EnvGroupRec()
+{
+    __try {
+        DWORD p = *(volatile DWORD*)0x6B70FC;
+        if (p) {
+            int idx = *(volatile int*)(p + 0x1614), n = *(volatile int*)0x7E2E14;
+            if (idx >= 0 && idx < n && n <= 64) { DWORD r = *(volatile DWORD*)(0x7E2DC0 + idx * 4); if (r) return r; }
+        }
+        return *(volatile DWORD*)0x7D112C;
+    } __except (1) { return 0; }
+}
+static const char* EnvGroupName()
+{
+    __try {
+        DWORD g = EnvGroupRec(); if (!g) return nullptr;
+        int ord = *(volatile int*)g, cnt = *(volatile signed char*)0x7DD5D0;
+        if (ord < 0 || ord >= cnt) return nullptr;
+        return (const char*)(0x7DD5D8 + ord * 0xE1);
+    } __except (1) { return nullptr; }
+}
+static bool PlayerPos(float* o)
+{
+    __try { DWORD p = *(volatile DWORD*)0x6B70FC; if (!p) return false;
+        for (int i = 0; i < 3; ++i) o[i] = *(volatile float*)(p + 0x1C + 4 * i); return true; } __except (1) { return false; }
+}
+static int EnvCamFind(const char* grp)
+{
+    if (!grp) return -1;
+    if (g_envCamN < 0) EnvCamLoad();
+    float p[3]; if (!PlayerPos(p)) return -1;
+    for (int i = 0; i < g_envCamN; ++i) {
+        const EnvCam& c = g_envCam[i];
+        if (_stricmp(c.group, grp)) continue;
+        if (c.off) return i;                    // v1.130: the player turned this interrogation's built-in angle off
+        float dx = p[0] - c.pl[0], dy = p[1] - c.pl[1], dz = p[2] - c.pl[2];
+        if (dx * dx + dy * dy + dz * dz < 4.0f) return i;   // v1.131: 2 m (was 5) - the player stands on the hotspot
+    }
+    return -1;
+}
+// v1.129 (Deck 1.128: after the interrogation the camera stayed on the custom spot whenever he stood there - player
+// +0x1614 keeps the LAST group; it is only reset at level start 0x4D1F90): the angle applies only while the game camera
+// is NOT the follow camera. Camera mode = [0x67AB50 + 0x23C] (switch at 0x406AB2: 1 = 3rd person 0x404CD0).
+static int CamMode() { __try { return *(volatile int*)0x67AD8C; } __except (1) { return -1; } }
+static void EnvCamStore(const char* grp, const float* pos, const float* rot)
+{
+    float p[3]; if (!grp || !PlayerPos(p)) return;
+    char path[MAX_PATH]; EnvCamPath(path);
+    char v[512];
+    snprintf(v, sizeof(v), "%.4f %.4f %.4f  %.5f %.5f %.5f  %.5f %.5f %.5f  %.5f %.5f %.5f  %.3f %.3f %.3f", pos[0], pos[1], pos[2],
+             rot[0], rot[1], rot[2], rot[3], rot[4], rot[5], rot[6], rot[7], rot[8], p[0], p[1], p[2]);
+    { int m = CamMode(); if (m >= 0 && m != 1) snprintf(v + strlen(v), sizeof(v) - strlen(v), "  %d", m); }
+    WritePrivateProfileStringA(grp, "Camera", v, path);
+    EnvCamLoad();
+    Log("interrogation cameras: '%s' - new angle saved (camera %.2f %.2f %.2f) - used in Uncut / Extended Cut", grp, pos[0], pos[1], pos[2]);
+}
+static void EnvCamDelete(const char* grp)
+{
+    if (!grp) return;
+    char path[MAX_PATH]; EnvCamPath(path);
+    WritePrivateProfileStringA(grp, nullptr, nullptr, path);
+    if (EnvCamHasBuiltin(grp)) WritePrivateProfileStringA(grp, "Camera", "off", path);   // v1.130: keeps the built-in one off too
+    EnvCamLoad();
+    Log("interrogation cameras: '%s' - custom angle removed (game camera again)", grp);
+}
+static void EnvCamApply()
+{
+    static DWORD lastG = 0; static int lastHit = -2;
+    DWORD g = EnvGroupRec();
+    if (!g) { lastG = 0; lastHit = -2; return; }
+    if (!g_envCams || g_photo) return;
+    int mode = CamMode();
+    int i = EnvCamFind(EnvGroupName());
+    // v1.131 (Deck 1.130 video: ~0.4 s of the game's close-up at the start - the game camera is not yet in mode 5 then):
+    // the angle holds while the interrogation itself runs ([0x7E2DBC] != 0, cleared when it ends), in any camera mode.
+    bool running = false; __try { running = *(volatile DWORD*)0x7E2DBC != 0; } __except (1) {}
+    // v1.146 (Deck: noose not finished, victim taken as a HOSTAGE -> the camera stayed on the noose angle): the game keeps
+    // [0x7E2DBC] set while the victim is held as a shield (see 0x1399 notes). Holding a hostage more than 1.5 s after the
+    // interrogation began = taken hostage out of it -> game camera. (The game briefly flags "hostage" at every start.)
+    static DWORD runT = 0; static bool wasRun = false;
+    if (running && !wasRun) runT = GetTickCount();
+    wasRun = running;
+    if (running && g_holdingHostage && GetTickCount() - runT > 1500) running = false;
+    if (i >= 0 && (g_envCam[i].off || !running)) i = -1;
+    if (i < 0 && lastHit < 0) { lastG = g; return; }   // quiet while nothing to do
+    if (g != lastG || i != lastHit) {
+        lastG = g; lastHit = i;
+        const char* nm = EnvGroupName();
+        Log("interrogation cameras: '%s' (camera mode %d) - %s", nm ? nm : "?", mode, i < 0 ? "game camera" : g_envCam[i].builtin ? "built-in angle on" : "your own angle on");
+    }
+    if (i < 0) return;
+    __try {
+        volatile float* pos = (volatile float*)0x67AB6C; volatile float* rot = (volatile float*)0x67AB78;
+        for (int k = 0; k < 3; ++k) pos[k] = g_envCam[i].pos[k];
+        for (int k = 0; k < 9; ++k) rot[k] = g_envCam[i].rot[k];
+    } __except (1) {}
+}
 static void TeleportTick();
 static void FakeStickTick();
 static void __cdecl Wrap_CameraUpdate(DWORD cam)
@@ -804,6 +973,7 @@ static void __cdecl Wrap_CameraUpdate(DWORD cam)
     FakeStickTick();                      // v0.66 debug (off unless [Developer] FakeStickTest=1)
     TeleportTick();                       // v0.49.6: Load position holds the player on the spot for a few frames
     ((void (__cdecl*)(DWORD))0x406A50)(cam);
+    EnvCamApply();                        // v1.127
     PhotoApplyNow();
 }
 static void PhotoExit()
@@ -818,7 +988,7 @@ static void PhotoExit()
         *(volatile float*)0x6769FC = 1.0f;
         *(volatile BYTE*)0x736738 = 0;
     } __except (1) {}
-    g_photoStepHeld = false; PhotoHoldClocks(false); g_photoStepFrames = 0;          // v1.64
+    PhotoHoldClocks(false); g_photoStepFrames = 0;          // v1.64
     g_photo = false;
     for (int i = 0; i < P_COUNT; ++i) if (g_raw[i]) g_padIgnore[i] = true;
     Log("photo mode off");
@@ -873,10 +1043,11 @@ static void PhotoFrame()
     if (g_photo) {
         DWORD ent = 0; BYTE lvl = 0;
         __try { ent = *(volatile DWORD*)0x6B70FC; lvl = *(volatile BYTE*)0x759BDC; } __except (1) {}
-        if (ent != g_photoEnt || !(lvl & 1)) { Log("photo mode: the level restarted / ended"); PhotoExit(); comboWas = combo; wasPaused = false; return; }
+        if (ent != g_photoEnt || !(lvl & 1) || g_playerLoads != g_photoLoads) {      // v1.165: + checkpoint restart
+            Log("photo mode: the level restarted / ended"); PhotoExit(); comboWas = combo; wasPaused = false; return; }
     }
     if (paused) {
-        if (g_photo && !wasPaused) { __try { *(volatile float*)0x6769FC = 1.0f; } __except (1) {} g_photoStepHeld = false; PhotoHoldClocks(false); Log("photo mode: game paused (camera input off until you resume)"); }
+        if (g_photo && !wasPaused) { __try { *(volatile float*)0x6769FC = 1.0f; } __except (1) {} PhotoHoldClocks(false); Log("photo mode: game paused (camera input off until you resume)"); }
         wasPaused = true; comboWas = combo; yWas = g_raw[P_NORTH]; return;
     }
     if (wasPaused) { wasPaused = false; bBlock = g_raw[P_EAST]; yWas = g_raw[P_NORTH]; comboWas = combo; }
@@ -927,15 +1098,30 @@ static void PhotoFrame()
             if (pl) { px = *(volatile float*)(pl + 0x1C); py = *(volatile float*)(pl + 0x20); pz = *(volatile float*)(pl + 0x24); }
             ++g_photoSaves;
             LogPairPlacement("camera saved");
+            { float cam[3] = { g_photoPos[0], g_photoPos[1], g_photoPos[2] }, fw[3] = { rot[6], rot[7], rot[8] }; LogQkPlacement(cam, fw); }
             Log("CAMERA SAVED #%d: pos %.3f %.3f %.3f | right %.4f %.4f %.4f | up %.4f %.4f %.4f | forward %.4f %.4f %.4f | FOV %.1f | player %.3f %.3f %.3f",
                 g_photoSaves, g_photoPos[0], g_photoPos[1], g_photoPos[2], rot[0], rot[1], rot[2], rot[3], rot[4], rot[5],
                 rot[6], rot[7], rot[8], g_photoFov, px, py, pz);
+            if (const char* grp = EnvGroupName()) EnvCamStore(grp, g_photoPos, g_photoRot);   // v1.127
+            else Log("interrogation cameras: no interrogation running - angle only logged");
             g_padIgnore[P_WEST] = false;
         } __except (1) { Log("camera tool: save failed"); }
         if (g_pad) SDL_RumbleGamepad(g_pad, 0x6000, 0x6000, 120);   // a short buzz = saved
     }
     xWas = g_raw[P_WEST];
-    float zoom = (g_raw[P_DUP] || PhotoKey(VK_PRIOR) ? -1.0f : 0.0f) + (g_raw[P_DDOWN] || PhotoKey(VK_NEXT) ? 1.0f : 0.0f);
+    {   // v1.127: hold Back (or Delete) 1 s during an interrogation = remove its custom angle
+        static DWORD backDown = 0; static bool done = false;
+        bool b = g_raw[P_BACK] || PhotoKey(VK_DELETE);
+        if (!b) { backDown = 0; done = false; }
+        else if (!backDown) backDown = now;
+        else if (!done && now - backDown > 1000) {
+            done = true;
+            const char* grp = EnvGroupName();
+            int k = grp ? EnvCamFind(grp) : -1;
+            if (k >= 0 && !g_envCam[k].off) { EnvCamDelete(grp); if (g_pad) SDL_RumbleGamepad(g_pad, 0xA000, 0xA000, 400); }
+        }
+    }
+    float zoom =(g_raw[P_DUP] || PhotoKey(VK_PRIOR) ? -1.0f : 0.0f) + (g_raw[P_DDOWN] || PhotoKey(VK_NEXT) ? 1.0f : 0.0f);
     int wheel = g_phMw; g_phMw = 0;                         // v1.21: mouse wheel up = closer (narrower lens)
     if (zoom != 0.0f || wheel) {
         g_photoFov += zoom * 20.0f * dt - wheel / 120.0f * 3.0f;
@@ -976,14 +1162,17 @@ static void PhotoFrame()
     const float* r = g_photoRot; const float* f = g_photoRot + 6;
     for (int i = 0; i < 3; ++i) g_photoPos[i] += (r[i] * lx - f[i] * ly) * speed * dt;
     g_photoPos[1] += (rt - lt) * speed * dt;
-    PhotoHoldClocks(g_photoFreeze && g_photoTrueFreeze);  // v1.64
+    // v1.165 (user: frame stepping a quick kill shows no wounds / face blood until photo mode is left): the game clock
+    // [0x676BCC] stayed held during a step, and the kill's blood timer + our timed wound marks run on it. A step now
+    // lets the clocks run for that one world update, so they keep pace with the animation.
+    PhotoHoldClocks(g_photoFreeze && g_photoTrueFreeze && g_photoStepFrames == 0);  // v1.64
     PhotoRemote();                                       // v0.76 dev: camera from photo_cam.txt (stump viewer)
     __try {
         volatile float* pos = (volatile float*)0x67AB6C;
         for (int i = 0; i < 3; ++i) pos[i] = g_photoPos[i];
         volatile float* rot = (volatile float*)0x67AB78;      // v0.49.1: interrogation cameras skip the copy
         for (int i = 0; i < 9; ++i) rot[i] = g_photoRot[i];
-        *(volatile float*)0x6769FC = g_photoFreeze && !g_photoTrueFreeze ? 1000.0f : 1.0f;   // v1.64: true freeze = world update skipped
+        *(volatile float*)0x6769FC = g_photoFreeze && !g_photoTrueFreeze ? 1000.0f : 1.0f;   // v1.64: true freeze = normal time, world update skipped
         *(volatile BYTE*)0x736738 = 1;
     } __except (1) {}
 }
@@ -1174,6 +1363,7 @@ static float g_fakeX = 0, g_fakeY = 0;
 static bool g_fakeOn = false;
 static float g_tpPos[3], g_tpRot[9];   // teleport (v0.49.6; moved up for the v0.66 stick test)
 static int   g_tpFrames = 0;
+static bool  g_tpDirty = false;   // v1.99b: the fetch key used g_tpPos - Load position reads the saved spot again
 static void FakeStickTick()
 {
     static DWORD t0 = 0; static int lastStep = -2; static float sp[3], home[3], homeRot[9]; static bool haveHome = false;
@@ -1351,6 +1541,43 @@ static bool InterrogationShieldMode()
     return on;
 }
 // force phase = interrogation running and the enemy not (yet) a shield: [Interrogation] buttons + boost
+// v1.99d diag: every object within 5 m of the player at an interrogation start - type, position, mesh, bone names
+static void NearObjectScan()
+{
+    static int runs = 0; if (runs++ >= 3) return;
+    __try {
+        DWORD pl = *(volatile DWORD*)0x6B70FC; if (!pl) return;
+        float pp[3] = { *(volatile float*)(pl + 0x1C), *(volatile float*)(pl + 0x20), *(volatile float*)(pl + 0x24) };
+        int n = 0;
+        for (int i = 0; i < 0x800 && n < 25; ++i) {
+            DWORD o = *(volatile DWORD*)(0x76DAE8 + i * 4); if (!o || o == pl) continue;
+            float dx = *(volatile float*)(o + 0x1C) - pp[0], dy = *(volatile float*)(o + 0x20) - pp[1], dz = *(volatile float*)(o + 0x24) - pp[2];
+            if (dx * dx + dy * dy + dz * dz > 25.0f) continue;
+            ++n;
+            char names[400] = ""; size_t nl = 0;
+            __try {
+                DWORD mesh = *(volatile DWORD*)(o + 0x94), skel = mesh ? *(volatile DWORD*)(mesh + 0x474) : 0;
+                if (skel) {
+                    int nb = *(volatile int*)(skel + 0x48) + *(volatile int*)(skel + 0x4C); DWORD recs = *(volatile DWORD*)(skel + 0x50);
+                    for (int b = 0; b < nb && b < 12 && recs && nl < sizeof(names) - 40; ++b) nl += snprintf(names + nl, sizeof(names) - nl, "%s ", (const char*)(recs + 0x88 * b + 0x6C));
+                }
+            } __except (1) {}
+            if (strstr(names, "wcpr-gear1")) __try {      // the wood chipper: its bones in world space
+                DWORD mesh = *(volatile DWORD*)(o + 0x94), mats = *(volatile DWORD*)(mesh + 8);
+                const volatile float* R = (const volatile float*)(o + 0x28);
+                Log("wood chipper %08X rot rows (%.2f %.2f %.2f) (%.2f %.2f %.2f) (%.2f %.2f %.2f)", o, R[0], R[1], R[2], R[3], R[4], R[5], R[6], R[7], R[8]);
+                for (int b = 0; b < 5 && mats; ++b) {
+                    const volatile float* m = (const volatile float*)(mats + 0x30 * b);
+                    float w[3]; for (int k = 0; k < 3; ++k) w[k] = m[9] * R[k] + m[10] * R[3 + k] + m[11] * R[6 + k] + *(volatile float*)(o + 0x1C + 4 * k);
+                    Log("wood chipper bone %d: model %.2f %.2f %.2f -> world %.2f %.2f %.2f", b, m[9], m[10], m[11], w[0], w[1], w[2]);
+                }
+            } __except (1) {}
+            Log("near object %08X slot %d: type %d at %.2f %.2f %.2f, mesh %08X, bones: %s", o, i, *(volatile int*)(o + 0x10),
+                *(volatile float*)(o + 0x1C), *(volatile float*)(o + 0x20), *(volatile float*)(o + 0x24), *(volatile DWORD*)(o + 0x94), names);
+        }
+        Log("near objects: %d within 5 m", n);
+    } __except (1) { Log("near objects: scan raised an exception"); }
+}
 static bool InterrogationForcePhase()
 {
     return *(volatile DWORD*)kCurrentInterrogation != 0 && !g_holdingHostage;
@@ -1383,10 +1610,33 @@ static float XboxAxis(float v)
     return v < 0 ? -r : r;
 }
 
+static int g_devPushVk = 0, g_devPullVk = 0;   // v1.99c rig: [Developer] InterrogationPushKey / InterrogationPullKey
 static DWORD __cdecl ConsoleStickValue()
 {
     static bool useLeft = false;
     float v = *(volatile float*)0x7E2E98;          // pretend stick from the mouse / trackpad
+    {   // v1.99c rig: hold the pretend stick (push = +1, pull = -1)
+        int k = (g_devPushVk && (GetAsyncKeyState(g_devPushVk) & 0x8000)) ? 1 : (g_devPullVk && (GetAsyncKeyState(g_devPullVk) & 0x8000)) ? -1 : 0;
+        static int nl = 0, lastK = 0; if (k != lastK && nl < 30) { ++nl; Log("rig interrogation key: stick %d (pretend stick was %.2f, pad mode flag [0x6675F4] %d)", k, v, (int)*(volatile BYTE*)0x6675F4); } lastK = k;
+        // 0x4D2620 zeroes the force while [0x6675F4] (pad mode) is set - the rig's keys switch it off while held
+        {   // ... and its "pad stick active?" check (call 0x525C00 at 0x4D27BF) sets it again - answered "no" while held
+            static BYTE orig[5]; static bool have = false, patched = false; BYTE* q = (BYTE*)0x4D27BF;
+            if (!have && q[0] == 0xE8 && (DWORD)(0x4D27C4 + *(int*)(q + 1)) == 0x525C00) { memcpy(orig, q, 5); have = true; }
+            if (have && (k != 0) != patched) {
+                static const BYTE no[5] = { 0x32, 0xC0, 0x90, 0x90, 0x90 };   // xor al, al
+                DWORD op; if (VirtualProtect(q, 5, PAGE_EXECUTE_READWRITE, &op)) { memcpy(q, k ? no : orig, 5); VirtualProtect(q, 5, op, &op); patched = k != 0; }
+            }
+        }
+        {   // diag: the interrogation position (controller +0x1648, read by 0x4D2620) while a rig key / U is held
+            DWORD ctl = *(volatile DWORD*)0x7CF804; static DWORD tl = 0; static int nd = 0;
+            bool u = (GetAsyncKeyState('U') & 0x8000) != 0;
+            if (ctl && (k || u) && GetTickCount() - tl > 300 && nd < 60) { tl = GetTickCount(); ++nd;
+                Log("rig interrogation: pos +1648 %.3f, +1664 %.3f, +1668 %.3f, type %d", *(volatile float*)(ctl + 0x1648),
+                    *(volatile float*)(ctl + 0x1664), *(volatile float*)(ctl + 0x1668), (int)*(volatile BYTE*)(*(volatile DWORD*)0x7E2DBC + 8)); }
+            if (ctl && u) { float p = *(volatile float*)(ctl + 0x1648) + 0.04f; if (p > 1.0f) p = 1.0f; *(volatile float*)(ctl + 0x1648) = p; }
+        }
+        if (k) { *(volatile BYTE*)0x6675F4 = 0; float f = (float)k; return *(DWORD*)&f; }
+    }
     if (g_cfg.consoleStick && g_pad && !g_enhOpen && !g_photo && InterrogationForcePhase()) {   // v0.50.1: not in photo mode
         float ry = XboxAxis(Axis(SDL_GAMEPAD_AXIS_RIGHTY));
         float ly = g_cfg.interrogationLeftStick ? XboxAxis(Axis(SDL_GAMEPAD_AXIS_LEFTY)) : 0.0f;
@@ -1513,14 +1763,15 @@ static void ApplyHolsterKey()
 //   invulnerable          player flags +0x84 bit 4 (Xbox +0x80; 7 damage checks on both)
 //   slaughter_cheat       player +0x168C = 20.0 (slaughter meter full, Xbox code 0x101287)
 //   slowmo                time scale float 0x6769FC (1 = normal, bigger = slower)
-//   show_hud_map          byte 0x7369D0  (HUD map / radar drawer 0x466350, called by the HUD every frame; draws with
+//   show_hud_map          byte 0x7369D0  (v1.162: REMOVED - draws nothing on PC, RF2 leftover; HUD map / radar drawer 0x466350, called by the HUD every frame; draws with
 //                         lines, no textures; sub-parts gated by 0x61FAD4 / 0x61FAD5 = on by default)
 //   display_music_name    byte 0x70FCE0  ("Current song: %s" pickup-style message at 0x4609BB)
 //   toggle_crouch_mode    player +0x46F byte (1 = press to toggle) + +0x298 dword (-1 / 0); readers 0x4AD4D0 0x4BE965 0x4C0732
 //   toggle_zoom_mode      player +0x470 byte + +0x468 dword (same pattern, Xbox handler 0x12DA00)
 int          g_devLogBones = 0;   // v0.50.1: [Developer] LogBones - bone / placement readout + L3+R3 player dumps
+static int   g_devNoRagdoll = 0;   // v1.70: [Developer] NoRagdolls (Xbox console Use_ragdoll off)
 static int   g_devBigHead = 0, g_devOldReticle = 0, g_devNoRespawn = 0, g_devUnlimitedEnv = 0, g_devHudOff = 0;
-static int   g_devInvuln = 0, g_devSlaughter = 0, g_devHudMap = 0, g_devSongNames = 0, g_devCrouchToggle = 0, g_devZoomToggle = 0;
+static int   g_devInvuln = 0, g_devSlaughter = 0, g_devSongNames = 0, g_devCrouchToggle = 0, g_devZoomToggle = 0;
 static float g_devSlowmo = 1.0f;
 extern int g_levelPoolMB;        // v0.58: defined with PatchLevelPools
 static int   g_bwFilter = 0;     // v1.15: default Off (user: most players do not want it); ours wins. 0 off, 1 on, 2 game / other mods. v0.58: [Display] BlackWhite: environment kills in black & white (v0.63: kills only)
@@ -1631,6 +1882,31 @@ static void ShadowDistFrame()
         if (logged++ < 6) Log("shadow distance: %d m (game 5)", d);
     }
 }
+// v1.167 (user, Dec 8: fan / heat on the Deck, game showed 63 fps with no limit): Frame cap. The game's own limiter
+// 0x524A90 (every frame) Sleep()s until the frame took at least [0x676A00] seconds (init 1/120 at 0x524A64; no busy-wait,
+// one Sleep then the frame is accepted with dt = that minimum, so game speed stays right). [Display] FrameCap writes
+// 1 / fps there: 0 = Off (the game's 120), 1 = 60, 2 = 50, 3 = 40, 4 = 30. Works in Desktop Mode and on Windows too.
+static int g_frameCap = 0;
+static void BodiesApply();                                 // v1.168 (below, next to PatchByte)
+static const int kFrameCapFps[5] = { 120, 60, 50, 40, 30 };
+static void FrameCapFrame()
+{
+    static int state = 0;                                  // 0 = not checked, 1 = ok, 2 = not the US exe value
+    volatile float* p = (volatile float*)0x676A00;
+    if (state == 0) {
+        if (*p == 0.0f) return;                            // the limiter has not set it up yet
+        state = (fabsf(*p - 1.0f / 120.0f) < 1e-6f) ? 1 : 2;
+        if (state == 2) Log("frame cap: 0x676A00 is %.6f, not the game's 1/120 - left alone", *p);
+    }
+    if (state != 1) return;
+    int k = (g_frameCap >= 0 && g_frameCap <= 4) ? g_frameCap : 0;
+    float want = 1.0f / (float)kFrameCapFps[k];
+    if (*p != want) {
+        *p = want;
+        static int logged = 0;
+        if (logged++ < 6) Log("frame cap: %s (minimum frame time %.2f ms)", k ? "on" : "off - the game's own 120 fps", want * 1000.0f);
+    }
+}
 static void BwKillByte()
 {
     static int lastK = -1, lastS = -1;
@@ -1657,6 +1933,55 @@ static void EnvFxCheck()
     }
     last = grp;
 }
+// v1.118 research logs (no gameplay change):
+// (1) Slaughter session: start / end of every Slaughter mode (player record +0x1F3), seconds (game clock 0x676BCC),
+//     meter at start, total refill (kills) and total drain, and the drain rate in seconds with no refill. Retail drain =
+//     1.25 / s (0x4BB45A), meter max 20 -> 16 s. A different rate with the "Longer Slaughter Mode" upgrade bought =
+//     the upgrade works.
+// (2) Level materials: the level's material table [[0x75DA10]+0x24], count +0x28, 0x44 each, flags +0x24. The Xbox
+//     renderer has per-pixel lighting for 0x4000, specular for 0x8000, bump mask for 0x1000|0x4000|0x8000 (Xbox
+//     0x17B9A0); PC 0x51ADC0 draws them without. Logged once per level: how many materials would use them.
+static void ResearchLogTick(DWORD pl)
+{
+    static int inSl = 0; static DWORD t0 = 0, tQuiet = 0; static float m0 = 0, last = 0, up = 0, down = 0, quietDown = 0;
+    DWORD now = *(volatile DWORD*)0x676BCC;
+    if (pl) {
+        int sl = *(volatile BYTE*)(pl + 0x1F3) ? 1 : 0;
+        float m = *(volatile float*)(pl + 0x168C);
+        if (sl && !inSl) { t0 = now; tQuiet = 0; m0 = last = m; up = down = quietDown = 0; }
+        else if (sl) {
+            float dm = m - last;
+            if (dm > 0.0001f) up += dm;
+            else if (dm < -0.0001f) { down -= dm; quietDown -= dm; }
+            last = m;
+        }
+        if (sl && inSl && tQuiet == 0) tQuiet = now;
+        if (!sl && inSl) {
+            float secs = (now - t0) / 1000.0f;
+            float qs = tQuiet ? (now - tQuiet) / 1000.0f : 0;
+            Log("slaughter session: %.1f s, meter at start %.2f (max %.0f), refilled %.2f, drained %.2f -> about %.2f per second "
+                "(retail 1.25 = 16 s for a full meter; a different value with Longer Slaughter Mode bought = the upgrade works)",
+                secs, m0, *(volatile float*)0x666E98, up, down, qs > 0.5f ? quietDown / qs : 0.0f);
+        }
+        inSl = sl;
+    }
+    static DWORD lastTbl = 0; static int lastCnt = -1;
+    DWORD lv = *(volatile DWORD*)0x75DA10;
+    if (!lv) return;
+    DWORD tbl = *(volatile DWORD*)(lv + 0x24); int cnt = *(volatile int*)(lv + 0x28);
+    if (!tbl || cnt <= 0 || cnt > 100000 || (tbl == lastTbl && cnt == lastCnt)) return;
+    lastTbl = tbl; lastCnt = cnt;
+    int pp = 0, sp = 0, bm = 0, bump = 0;
+    for (int i = 0; i < cnt; ++i) {
+        DWORD f = *(volatile DWORD*)(tbl + i * 0x44 + 0x24);
+        if (f & 0x4000) ++pp;
+        if (f & 0x8000) ++sp;
+        if (f & 0x1000) ++bump;
+        if ((f & 0x1000) && (f & 0xC000)) ++bm;
+    }
+    Log("level materials: %d - Xbox-only lighting would apply to %d (per-pixel light 0x4000), %d (specular 0x8000), "
+        "%d (bump 0x1000; %d with a bump mask)", cnt, pp, sp, bump, bm);
+}
 static void DevApply()
 {
     static int lastInvuln = 0;
@@ -1664,32 +1989,17 @@ static void DevApply()
     static float lastSlow = 1.0f;
     __try {
         *(volatile BYTE*)0x7CF81C = (BYTE)(g_devBigHead ? 1 : 0);
+        *(volatile BYTE*)0x6776C8 = (BYTE)(g_devNoRagdoll ? 0 : 1);   // v1.70: ragdoll master switch (read only by 0x552010)
         *(volatile BYTE*)0x7D1110 = (BYTE)(g_devOldReticle ? 1 : 0);
         *(volatile BYTE*)0x7EEE40 = (BYTE)(g_devNoRespawn ? 1 : 0);
         *(volatile BYTE*)0x7D10CC = (BYTE)(g_devUnlimitedEnv ? 1 : 0);
         *(volatile BYTE*)0x736738 = (BYTE)((g_devHudOff || (g_photo && !PhotoHeld())) ? 1 : 0);   // v1.19 / v1.29: not while paused
-        *(volatile BYTE*)0x7369D0 = (BYTE)(g_devHudMap ? 1 : 0);
         if (g_devForceBW) *(volatile BYTE*)0x70E231 = 1;
         InterKillScore();                                  // v0.66
         ShadowDistFrame();                                 // v0.81
+        FrameCapFrame();                                   // v1.167
+        BodiesApply();                                     // v1.168 (does nothing unless the setting changed)
         BwKillByte();                                      // v0.63: kills / Slaughter mode switches (v0.60: beats PunisherPlugin)
-        if (g_devHudMap) {
-            // v0.50.5: the map's place / size (0x7369AC..0x7369C8) is set by an Xbox init function (0x9ABD0) that the PC
-            // build dropped -> all 0 = nothing drawn. Xbox values for 640x480: 100 x 100 px, 30 px from the left,
-            // 130 px above the bottom, range 100, dot 10. Scaled to the screen height here.
-            int H = *(volatile int*)0x913254;
-            static int laidOutFor = 0;
-            if (H > 0 && (H != laidOutFor || *(volatile int*)0x7369B4 == 0)) {
-                float k = H / 480.0f; int sz = (int)(100 * k + 0.5f);
-                *(volatile int*)0x7369AC = 1;    *(volatile int*)0x7369B0 = 0;
-                *(volatile int*)0x7369B4 = sz;   *(volatile int*)0x7369B8 = sz;
-                *(volatile int*)0x7369BC = H - (int)(130 * k + 0.5f);
-                *(volatile int*)0x7369C0 = (int)(30 * k + 0.5f);
-                *(volatile int*)0x7369C4 = 100;  *(volatile int*)0x7369C8 = 10;
-                laidOutFor = H;
-                Log("dev: HUD map laid out %dx%d px at %d,%d (screen height %d)", sz, sz, *(volatile int*)0x7369C0, *(volatile int*)0x7369BC, H);
-            }
-        }
         *(volatile BYTE*)0x70FCE0 = (BYTE)(g_devSongNames ? 1 : 0);
         {   // v0.50.5: env quick kills (fryer, stove, fuse box ...) use a spot trigger whose use count (+0x58) reaches its
             // limit (+0x54); the spot finder 0x4C1DA0 then skips it (jg at 0x4C216B). Unlimited_env_actions only
@@ -1763,6 +2073,7 @@ static void DevApply()
             }
         }
         DWORD pl = *(volatile DWORD*)0x7CF804;
+        __try { ResearchLogTick(pl); } __except (1) {}     // v1.118
         if (pl) {
             if (g_devSlaughter) *(volatile float*)(pl + 0x168C) = 20.0f;
             static int lastCrouch = -1, lastZoom = -1;
@@ -1818,6 +2129,8 @@ static GetDeviceData_t  o_GetDeviceData = nullptr;
 static void* g_mouse = nullptr;
 
 static bool g_wasInterrogating = false;
+static void NooseBloodTick(bool interrogating);   // v1.131
+static void NooseAnimTick(bool interrogating);    // v1.138
 static float g_accX = 0, g_accY = 0;       // sub-count remainder of stick movement
 static DWORD g_seq = 0x40000000;
 
@@ -1890,10 +2203,198 @@ static void AimAssist(float& sx, float& sy, float dt)
         g_accX += turn * g_aaCpr;
     }
 }
+// v1.162 (user, Dec 7: Grand Nixon Island laggy from the level start, on the Deck and docked): frame-rate probe.
+// Every 15 s in a level: frames, average fps, worst frame, slow frames, and how long OUR per-frame code (the mouse-poll
+// hook below = input + gore / limit / blood ticks) took - plus the two settings that cost the most per frame
+// (Shadow distance: real render-to-texture shadows up to N m, game 5).
+static LARGE_INTEGER g_pfLast = {}, g_pfF = {};
+static double g_pfSum = 0, g_pfMax = 0, g_pfOur = 0, g_pfOurMax = 0;
+static int g_pfN = 0, g_pf33 = 0, g_pf50 = 0; static DWORD g_pfT0 = 0;
+struct PfScope {
+    LARGE_INTEGER t;
+    PfScope() { QueryPerformanceCounter(&t); }
+    ~PfScope() { LARGE_INTEGER e; QueryPerformanceCounter(&e); double us = (double)(e.QuadPart - t.QuadPart) * 1e6 / (double)g_pfF.QuadPart;
+                 g_pfOur += us; if (us > g_pfOurMax) g_pfOurMax = us; }
+};
+// v1.166 (user, Dec 8: Grand Nixon much slower in Gaming Mode than in Desktop Mode, same settings): the perf lines also
+// say what the Deck itself was doing. Under Proton the Linux files are visible as Z:\ - a background thread reads once a
+// second: CPU clock (all cores, cpufreq), GPU clock (amdgpu pp_dpm_sclk '*' line), GPU busy %, APU power + its cap (TDP
+// limit) and the APU temperature. On Windows these files do not exist -> nothing is read, nothing is logged.
+// Once at start: Gaming Mode (gamescope) / Desktop Mode, the Proton tool and the Wine version.
+static volatile LONG g_sysOn = 0;
+static CRITICAL_SECTION g_sysCs;
+static double g_sysCpu = 0, g_sysCpuLo = 0, g_sysGpu = 0, g_sysGpuLo = 0, g_sysBusy = 0, g_sysW = 0, g_sysTemp = 0, g_sysTempHi = 0;
+static int g_sysN = 0; static double g_sysCap = 0;
+static char g_sysGpuDir[MAX_PATH] = "", g_sysHwmon[MAX_PATH] = "";
+static bool SysReadText(const char* path, char* buf, int cap)
+{
+    FILE* f = fopen(path, "rb"); if (!f) return false;
+    size_t n = fread(buf, 1, cap - 1, f); fclose(f); buf[n] = 0; return n > 0;
+}
+static double SysReadNum(const char* path) { char b[64]; return SysReadText(path, b, sizeof(b)) ? atof(b) : -1; }
+static DWORD WINAPI SysProbe(LPVOID)
+{
+    char p[MAX_PATH], b[512];
+    for (;;) {
+        double cpu = 0; int nc = 0;
+        for (int i = 0; i < 16; ++i) {
+            snprintf(p, sizeof(p), "Z:\\sys\\devices\\system\\cpu\\cpu%d\\cpufreq\\scaling_cur_freq", i);
+            double v = SysReadNum(p); if (v <= 0) break; cpu += v; ++nc;
+        }
+        double gpu = -1, busy = -1, w = -1, temp = -1, capw = -1;
+        if (g_sysGpuDir[0]) {
+            snprintf(p, sizeof(p), "%s\\pp_dpm_sclk", g_sysGpuDir);
+            if (SysReadText(p, b, sizeof(b)))
+                for (char* l = b; l && *l; ) {                     // "1: 1600Mhz *"
+                    char* e = strchr(l, '\n'); if (e) *e = 0;
+                    if (strchr(l, '*')) { const char* c = strchr(l, ':'); if (c) gpu = atof(c + 1); }
+                    l = e ? e + 1 : nullptr;
+                }
+            snprintf(p, sizeof(p), "%s\\gpu_busy_percent", g_sysGpuDir); busy = SysReadNum(p);
+        }
+        if (g_sysHwmon[0]) {
+            snprintf(p, sizeof(p), "%s\\power1_average", g_sysHwmon); w = SysReadNum(p);
+            if (w <= 0) { snprintf(p, sizeof(p), "%s\\power1_input", g_sysHwmon); w = SysReadNum(p); }
+            snprintf(p, sizeof(p), "%s\\power1_cap", g_sysHwmon); capw = SysReadNum(p);
+            snprintf(p, sizeof(p), "%s\\temp1_input", g_sysHwmon); temp = SysReadNum(p);
+        }
+        EnterCriticalSection(&g_sysCs);
+        if (nc) { double c = cpu / nc / 1e6; g_sysCpu += c; if (!g_sysN || c < g_sysCpuLo) g_sysCpuLo = c; }
+        if (gpu > 0) { g_sysGpu += gpu; if (!g_sysN || gpu < g_sysGpuLo) g_sysGpuLo = gpu; }
+        if (busy >= 0) g_sysBusy += busy;
+        if (w > 0) g_sysW += w / 1e6;
+        if (capw > 0) g_sysCap = capw / 1e6;
+        if (temp > 0) { g_sysTemp += temp / 1000; if (temp / 1000 > g_sysTempHi) g_sysTempHi = temp / 1000; }
+        ++g_sysN;
+        LeaveCriticalSection(&g_sysCs);
+        Sleep(1000);
+    }
+}
+// v1.169: which Direct3D 8 really runs (research item 6). Game-folder d3d8.dll = a wrapper / proxy; it may load the
+// system d3d8, which under Proton is Wine's WineD3D unless PROTON_DXVK_D3D8=1 (then DXVK). Laptop Dec 8: DXVK 3.1.1's
+// d3d8 + d3d9 in the game folder ran the mod fine.
+static bool ModHasText(HMODULE m, const char* txt)
+{
+    if (!m) return false;
+    auto dos = (IMAGE_DOS_HEADER*)m; auto nt = (IMAGE_NT_HEADERS*)((BYTE*)m + dos->e_lfanew);
+    const BYTE* b = (const BYTE*)m; size_t n = nt->OptionalHeader.SizeOfImage, L = strlen(txt);
+    __try {
+        for (size_t i = 0; i + L < n; i += 0x1000) {   // page by page: skip what is not readable
+            MEMORY_BASIC_INFORMATION mi; if (!VirtualQuery(b + i, &mi, sizeof(mi)) || mi.State != MEM_COMMIT || (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) continue;
+            size_t end = i + 0x1000 + L < n ? i + 0x1000 + L : n;
+            for (size_t j = i; j + L <= end; ++j) if (b[j] == (BYTE)txt[0] && !memcmp(b + j, txt, L)) return true;
+        }
+    } __except (1) {}
+    return false;
+}
+static void D3DModulesLog()
+{
+    static bool done = false; if (done) return; done = true;
+    char p8[MAX_PATH] = "", p9[MAX_PATH] = "";
+    HMODULE m8 = GetModuleHandleA("d3d8.dll"), m9 = GetModuleHandleA("d3d9.dll");
+    if (m8) GetModuleFileNameA(m8, p8, sizeof(p8));
+    if (m9) GetModuleFileNameA(m9, p9, sizeof(p9));
+    bool wined3d = GetModuleHandleA("wined3d.dll") != nullptr;
+    bool dxvk = ModHasText(m9, "DXVK") || ModHasText(m8, "DXVK") || ModHasText(m9, "dxvk") || ModHasText(m8, "dxvk");
+    // a proxy d3d8 loads the real one under the same name from the system folder - list every d3d8 / d3d9 module
+    char extra[600] = ""; HANDLE sn = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
+    if (sn != INVALID_HANDLE_VALUE) {
+        MODULEENTRY32W me = {}; me.dwSize = sizeof(me);
+        for (BOOL ok = Module32FirstW(sn, &me); ok; ok = Module32NextW(sn, &me)) {
+            char mod[256], path[MAX_PATH];
+            WideCharToMultiByte(CP_ACP, 0, me.szModule, -1, mod, sizeof(mod), nullptr, nullptr);
+            WideCharToMultiByte(CP_ACP, 0, me.szExePath, -1, path, sizeof(path), nullptr, nullptr);
+            if (_stricmp(mod, "d3d8.dll") && _stricmp(mod, "d3d9.dll") && _stricmp(mod, "wined3d.dll")) continue;
+            if (!_stricmp(path, p8) || !_stricmp(path, p9)) continue;
+            if (ModHasText(me.hModule, "DXVK") || ModHasText(me.hModule, "dxvk")) dxvk = true;
+            size_t l = strlen(extra); snprintf(extra + l, sizeof(extra) - l, "%s%s", l ? ", " : "", path);
+        }
+        CloseHandle(sn);
+    }
+    Log("renderer: %s - d3d8 %s%s%s%s%s", dxvk ? "DXVK (Vulkan)" : wined3d ? "WineD3D (Wine's own, slower)" : "Windows Direct3D",
+        p8[0] ? p8 : "not loaded", p9[0] ? ", d3d9 " : "", p9, extra[0] ? "; also loaded: " : "", extra);
+}
+static void SysProbeStart()
+{
+    D3DModulesLog();   // v1.169
+    static bool tried = false; if (tried) return; tried = true;
+    if (GetFileAttributesA("Z:\\sys\\devices\\system\\cpu") == INVALID_FILE_ATTRIBUTES) return;   // not Linux / Proton
+    char p[MAX_PATH];
+    for (int i = 0; i < 4 && !g_sysGpuDir[0]; ++i) {
+        snprintf(p, sizeof(p), "Z:\\sys\\class\\drm\\card%d\\device\\pp_dpm_sclk", i);
+        if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES) snprintf(g_sysGpuDir, sizeof(g_sysGpuDir), "Z:\\sys\\class\\drm\\card%d\\device", i);
+    }
+    if (g_sysGpuDir[0]) {
+        WIN32_FIND_DATAA fd; snprintf(p, sizeof(p), "%s\\hwmon\\hwmon*", g_sysGpuDir);
+        HANDLE h = FindFirstFileA(p, &fd);
+        if (h != INVALID_HANDLE_VALUE) { snprintf(g_sysHwmon, sizeof(g_sysHwmon), "%s\\hwmon\\%s", g_sysGpuDir, fd.cFileName); FindClose(h); }
+    }
+    char gs[8] = "", de[64] = "", tool[1024] = "";
+    bool gamescope = GetEnvironmentVariableA("GAMESCOPE_WAYLAND_DISPLAY", gs, sizeof(gs)) > 0;
+    GetEnvironmentVariableA("XDG_CURRENT_DESKTOP", de, sizeof(de));
+    GetEnvironmentVariableA("STEAM_COMPAT_TOOL_PATHS", tool, sizeof(tool));
+    if (char* c = strchr(tool, ':')) *c = 0;
+    const char* tn = tool; for (const char* s = tool; *s; ++s) if (*s == '/' || *s == '\\') tn = s + 1;
+    const char* wv = "?";
+    if (HMODULE nt = GetModuleHandleA("ntdll.dll"))
+        if (auto f = (const char* (__cdecl*)())GetProcAddress(nt, "wine_get_version")) wv = f();
+    Log("system: Linux / Proton - %s%s%s, Proton tool '%s', Wine %s; GPU %s; clocks / power read once a second for the perf lines",
+        gamescope ? "Gaming Mode (gamescope)" : "Desktop Mode", de[0] ? " / desktop " : "", de, tn[0] ? tn : "?", wv,
+        g_sysGpuDir[0] ? g_sysGpuDir : "not found");
+    InitializeCriticalSection(&g_sysCs);
+    InterlockedExchange(&g_sysOn, 1);
+    CreateThread(nullptr, 0, SysProbe, nullptr, 0, nullptr);
+}
+// "; Deck: CPU 2.8 GHz (low 1.4), GPU 1600 MHz (low 400), GPU busy 85 %, APU 12.1 W (limit 15 W), 70 C (max 74)"
+static void SysProbeText(char* out, int cap)
+{
+    out[0] = 0;
+    if (!g_sysOn) return;
+    EnterCriticalSection(&g_sysCs);
+    int n = g_sysN;
+    if (n) {
+        int k = snprintf(out, cap, "; Deck: CPU %.2f GHz (low %.2f)", g_sysCpu / n, g_sysCpuLo);
+        if (g_sysGpu > 0 && k < cap) k += snprintf(out + k, cap - k, ", GPU %.0f MHz (low %.0f), GPU busy %.0f %%", g_sysGpu / n, g_sysGpuLo, g_sysBusy / n);
+        if (g_sysW > 0 && k < cap) k += snprintf(out + k, cap - k, ", APU %.1f W (limit %.0f W)", g_sysW / n, g_sysCap);
+        if (g_sysTemp > 0 && k < cap) k += snprintf(out + k, cap - k, ", %.0f C (max %.0f)", g_sysTemp / n, g_sysTempHi);
+    }
+    g_sysCpu = g_sysCpuLo = g_sysGpu = g_sysGpuLo = g_sysBusy = g_sysW = g_sysTemp = g_sysTempHi = 0; g_sysN = 0;
+    LeaveCriticalSection(&g_sysCs);
+}
+static void PerfFrame()
+{
+    LARGE_INTEGER t; QueryPerformanceCounter(&t);
+    if (!g_pfF.QuadPart) QueryPerformanceFrequency(&g_pfF);
+    if (g_pfLast.QuadPart) {
+        double ms = (double)(t.QuadPart - g_pfLast.QuadPart) * 1000.0 / (double)g_pfF.QuadPart;
+        // v1.169: with the 30 fps frame cap every frame is ~33.3 ms, so "slow" starts at 40 ms there (laptop: half the frames counted)
+        double slow = g_frameCap == 4 ? 40.0 : 33.4;
+        if (ms < 500) { g_pfSum += ms; ++g_pfN; if (ms > g_pfMax) g_pfMax = ms; if (ms > slow) ++g_pf33; if (ms > 50) ++g_pf50; }
+    }
+    g_pfLast = t;
+    DWORD now = GetTickCount();
+    if (!g_pfT0) g_pfT0 = now;
+    if (now - g_pfT0 < 15000) return;
+    bool inLevel = *(volatile DWORD*)0x6B70FC != 0;
+    SysProbeStart();                                      // v1.166
+    char sys[256]; SysProbeText(sys, sizeof(sys));
+    RECT rc = {}; HWND w = GetActiveWindow(); if (w) GetClientRect(w, &rc);
+    char cap[16];
+    if (g_frameCap > 0 && g_frameCap <= 4) snprintf(cap, sizeof(cap), "%d fps", kFrameCapFps[g_frameCap]); else snprintf(cap, sizeof(cap), "off");
+    if (g_pfN > 30 && inLevel)
+        Log("perf: %d frames in %lu s - average %.1f fps (%.1f ms), worst %.0f ms, %d frames over %d ms, %d over 50 ms; "
+            "our per-frame code %.2f ms average (worst %.1f ms); shadow distance %d m, frame cap %s; window %ldx%ld (screen %dx%d)%s",
+            g_pfN, (now - g_pfT0) / 1000, 1000.0 * g_pfN / g_pfSum, g_pfSum / g_pfN, g_pfMax, g_pf33, g_frameCap == 4 ? 40 : 33, g_pf50,
+            g_pfOur / g_pfN / 1000.0, g_pfOurMax / 1000.0, g_shadowDist, cap, rc.right, rc.bottom,
+            GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), sys);
+    g_pfT0 = now; g_pfSum = g_pfMax = g_pfOur = g_pfOurMax = 0; g_pfN = g_pf33 = g_pf50 = 0;
+}
 static HRESULT WINAPI Hook_GetDeviceState(void* self, DWORD size, LPVOID data)
 {
     HRESULT hr = o_GetDeviceState(self, size, data);
     if (self != g_mouse || FAILED(hr) || !data || size < 16) return hr;
+    PerfFrame();                                          // v1.162
+    PfScope pfScope;
     {   // v1.151: the Extended menu takes the mouse (movement, wheel, left / right button presses)
         static bool lWas = false, rWas = false;
         LONG* mm = (LONG*)data; BYTE* bb = (BYTE*)data + 12;
@@ -1928,6 +2429,7 @@ static HRESULT WINAPI Hook_GetDeviceState(void* self, DWORD size, LPVOID data)
             interrogating ? ((*(volatile BYTE*)(g + 0xCC) & 0x2) ? " (standard)" : " (environment)") : "");
         g_wasInterrogating = interrogating;
         if (interrogating) g_placeStart = GetTickCount(), g_placeStep = 0;
+        if (interrogating) NearObjectScan();                          // v1.99d diag (wood chipper entity / bones)
     }
     if (g_devLogBones && interrogating && g_placeStep < 4 && GetTickCount() - g_placeStart > (DWORD)(1000 + 2000 * g_placeStep)) {
         char why[32]; snprintf(why, sizeof(why), "%.0f s into the interrogation", (GetTickCount() - g_placeStart) / 1000.0);
@@ -1942,6 +2444,8 @@ static HRESULT WINAPI Hook_GetDeviceState(void* self, DWORD size, LPVOID data)
     UpdateQuickKillRumble();
     GorePendingUpdate();   // v0.46.3
     UpdateEnvKillPulses();
+    NooseBloodTick(interrogating);                          // v1.131
+    NooseAnimTick(interrogating);                           // v1.138
     if (InterrogationShieldMode()) interrogating = false;   // (called every frame so its log state stays right)   // v0.11: shield after the interrogation = normal camera
     bool standard = interrogating && (*(volatile BYTE*)(grp + 0xCC) & 0x2);
     float boost = !interrogating ? 1.0f : (standard ? g_cfg.interrogationBoost : g_cfg.envInterrogationBoost);
@@ -2091,14 +2595,37 @@ static int __cdecl Hook_SlaughterFoley(const char* name)
     }
     return id;
 }
+// v1.116: Slaughter background music for the Apartment and Pier 74 Revisited levels. Slaughter start (0x4C16BC) builds
+//   "SL_BG_%s_%d" from the level file name minus its last character (Apart1 / ApartA -> "Apart", harb2nd1 -> "harb2nd")
+//   but the files in audio.vpp are SL_BG_APRT_1-3 and SL_BG_HAR2ND_1-3 -> those two levels never got Slaughter music
+//   (every build). Always on (bug fix, v1.117): maps the two names; every other level is passed through unchanged.
+static int g_slMusicFix = 1;
+static int g_slMusicLogs = 0;
+static int __cdecl Hook_SlaughterMusicName(char* buf, const char* fmt, const char* lvl, int n)
+{
+    const char* use = lvl;
+    if (g_slMusicFix && lvl) {
+        if (!_stricmp(lvl, "Apart")) use = "APRT";
+        else if (!_stricmp(lvl, "harb2nd")) use = "HAR2ND";
+    }
+    int r = sprintf(buf, fmt, use, n);
+    if (g_slMusicLogs++ < 20) {
+        if (use != lvl) Log("slaughter music: %s (name fixed; the game asked for the missing SL_BG_%s_%d)", buf, lvl, n);
+        else Log("slaughter music: %s", buf);
+    }
+    return r;
+}
 static void InstallWindowedAndWhispers(const char* ini)
 {
     g_windowed = GetPrivateProfileIntA("Display", "Windowed", 0, ini) ? 1 : 0;
-    g_whispers = GetPrivateProfileIntA("Beta", "FlashbackWhispers", 0, ini) ? 1 : 0;
+    // v1.115: the whispers belong to the cut 2004 PISTOL Slaughter mode (user, Nov 29: they match its music), so the
+    // retail knife mode no longer gets them and the menu row is gone. The hook stays for the pistol-mode rework.
+    g_whispers = 0;
     g_aimAssist = GetPrivateProfileIntA("Settings", "AimAssist", 0, ini) ? 1 : 0;              // v0.52
     { char v[32]; GetPrivateProfileStringA("Settings", "AimMagnetStrength", "1.0", v, sizeof(v), ini); g_aimMagnet = (float)atof(v);
       if (g_aimMagnet < 0) g_aimMagnet = 0; if (g_aimMagnet > 3) g_aimMagnet = 3; }
     PatchCall(0x4B8705, (void*)Hook_SlaughterFoley, 0x461040);   // always hooked; does nothing while the option is off
+    PatchCall(0x4C16BC, (void*)Hook_SlaughterMusicName, 0x5DAADD);   // sprintf of "SL_BG_%s_%d"
     if (g_windowed) {
         BYTE* p = (BYTE*)0x4DD761;
         if (p[0] == 0x6A && p[1] == 0x01) {
@@ -2472,8 +2999,2687 @@ static int __cdecl GunfireHeadSkip(DWORD ret, DWORD type)
 // Hooked at 0x4148F7 (mov ecx,[ebx+0x9D0]): 1 = go to the gib path, 2 = no gib (0x41492D), 0 = the game's own test.
 static int g_goreCritPct = 25;
 static int g_critLogs = 0;
+static int g_gunPool = 1;                 // v1.63: [Gore] GunInterrogationPool - blood pool after the gun interrogation kill
+// ---- v1.63: extra flying chunks on a head gib (user: the 2004 Flashback video shows a big head piece plus 3-4
+// fist-sized chunks). The gib code 0x411870 spawns its ONE piece with 0x4AE090(model, pos xyz, frame 0x24 bytes,
+// flags 0x43, 0x2000, [0x61E95C], 10.0, lifetime, 0, -1, trail effect) = 21 dwords (call at 0x411C4D), then sets
+// its velocity (0x53FFA0 / 0x53FE40 on [piece + 0x234]). The model comes from 0x529E30(name) with the names in the
+// class record (0x6B72D0 + class * 0x2D0 + slot * 0x18; slot 0 = head "limb-neck", 1 = left arm "Gib_small").
+// After the head piece we spawn [Gore] HeadGibChunks more with the arm chunk model, thrown up and out at random.
+static int g_headChunks = 3;
+static int g_chunkLogs = 0;
+static bool g_chunkSpawnOk = true;
+typedef DWORD (__cdecl* GibSpawn_t)(DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD,
+                                    DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD);
+// v1.63: is a file in the player's mini.vpp? (its name directory is at the start of the file)
+static bool MiniHas(const char* name)
+{
+    static char buf[262144]; static size_t n = 0; static bool read = false;
+    if (!read) {
+        read = true;
+        char exe[MAX_PATH], q[MAX_PATH]; GetModuleFileNameA(NULL, exe, MAX_PATH); if (char* z = strrchr(exe, '\\')) *z = 0;
+        snprintf(q, MAX_PATH, "%s\\dvd_pc\\data\\mini.vpp", exe);
+        if (FILE* f = fopen(q, "rb")) { n = fread(buf, 1, sizeof(buf), f); fclose(f); }
+    }
+    size_t l = strlen(name);
+    for (size_t i = 0; i + l <= n; ++i) if (!_strnicmp(buf + i, name, l)) return true;
+    return false;
+}
+static float ChunkRand(float lo, float hi) { return lo + (hi - lo) * (rand() / (float)RAND_MAX); }
+// ---- v1.66 (user, Nov 24): head-pop blood + bleeding gib pieces. Both use the game's blood drop maker
+// 0x41F5C0(handle, point, pos*, count, ms between, factor, type): drops fall from pos and land as floor splats.
+// count -> round(count * 0.667) drops, halved when type = -1 (free-standing). At most 10 drop makers at once
+// ([0x6D89A8], cap 0x41F60F) - we keep 3 free for quick kills.
+// a) Head pop: the gib code 0x411870 starts ~40 drops (53 with a big splat) on the corpse's NECK point, 33 / 66 ms
+//    apart (call 0x411D2C). They follow the body down and land on one spot = the "pool at the neck" (the retail
+//    20-mark floor pool hid it; ours keeps 300 marks). Splatter: 3/4 of them fall at once around where the head popped
+//    (12 spots, 0.1 - 0.75 m out, 3 drops each), a quarter stays on the neck (small puddle where he lands).
+// b) Gib pieces (head piece, chunks, arm / leg pieces): a drop every ~90 ms while a piece flies, a splat where it stops.
+static int g_headSplatter = 1;      // [Gore] HeadPopSplatter
+static int g_pieceBlood = 1;        // [Gore] GibPieceBlood
+typedef int (__cdecl* Drops_t)(DWORD, int, float*, int, int, DWORD, int);
+static int DropMakersFree() { __try { return 10 - *(volatile int*)0x6D89A8; } __except (1) { return 0; } }
+static void FreeDrops(const float* pos, int drops, int ms)        // about `drops` free-standing drops
+{
+    float p[3] = { pos[0], pos[1], pos[2] };
+    int count = drops * 3;                                         // x 0.667 x 0.5 (type -1) = drops
+    __try { ((Drops_t)0x41F5C0)(0xFFFFFFFF, -1, p, count, ms, 0x3F59999A, -1); } __except (1) {}
+}
+// ---- v1.118: GUNFIRE WALL BLOOD (notes\RESEARCH_GUNFIRE_WALL_BLOOD_2026-11-28.md). The game's own bullet splatter
+// (0x41F0F0 -> world decal list 0x40B040) never shows on PC. Every bleeding bullet hit on a character calls the body
+// mark 0x41F360(victim, pos*, shot*, a, b) - Path A 0x41FE90 and Path B 0x500EBD. After it we cast a ray along the
+// bullet (shot +0x18) from just behind the victim and stamp a spatter splat where it meets a wall / floor / object with
+// the splat system bullet holes and drop landings use (0x40BB00; argument setup ported from the drop landing
+// 0x41F76E..0x41F950). [Gore] GunfireWallBlood 1 = on (Extended preset), 0 = off (retail); GunWallBloodSize x;
+// GunWallBloodRange m. Throttle: one stamp per 120 ms overall, 6 per victim a second.
+static int g_gunWall = 1;
+static float g_gunWallSize = 1.0f, g_gunWallRange = 2.5f;
+static int g_gunWallLog = 0;
+static long g_gunWallStamps = 0, g_gunWallMiss = 0, g_gunWallCalls[2] = { 0, 0 };
+typedef int (__cdecl* BodyMark_t)(DWORD, float*, BYTE*, DWORD, DWORD);
+static int WallStamp(DWORD tex, BYTE* out, float half)
+{
+    if (!tex || half < 0.02f) return 0;
+    int ok = 0;
+    __try {
+        DWORD obj = ((DWORD (__cdecl*)(DWORD))0x4A9460)(*(DWORD*)(out + 0x2C));
+        DWORD surf = ((DWORD (__cdecl*)(BYTE*))0x495400)(out + 0x30);
+        if (surf && ((*(volatile DWORD*)(surf + 0x1C) >> 20) & 1)) return 0;                // the game's no-decal surface
+        if (obj && *(volatile int*)(obj + 0x10) == 8 && (*(volatile DWORD*)(obj + 0x268) & 0x4000)) return 0;
+        DWORD mat = ((DWORD (__cdecl*)(BYTE*))0x4953E0)(out + 0x30);
+        BYTE b9 = (BYTE)((DWORD (__cdecl*)(DWORD))0x4A3A60)(mat);
+        int id = -1; bool go = true;
+        if (surf) {                                                                       // movers (0x41F897)
+            DWORD f = *(volatile DWORD*)(surf + 0x1C);
+            if ((f >> 17) & 1 || (f >> 19) & 1) { id = *(volatile int*)(surf + 0x34); if ((f >> 16) & 1) go = false; }
+            if (obj && *(volatile int*)(obj + 0x10) == 8) {
+                DWORD e = ((DWORD (__cdecl*)(DWORD))0x4A5080)(*(volatile DWORD*)(obj + 0x4C));
+                if (e && (*(volatile DWORD*)(e + 0x2B4) & 0x80000)) id = *(volatile int*)(e + 0xC);
+            }
+        }
+        if (!go) return 0;
+        DWORD light[4] = { 0, 0, 0, 0 };
+        ((void (__thiscall*)(DWORD*))0x540230)(light);
+        ((void (__cdecl*)(BYTE*, DWORD*))0x4A1690)(out + 0x30, light);
+        BYTE b7 = (BYTE)((DWORD (__cdecl*)(BYTE*))0x4A1670)(out + 0x30);
+        DWORD hs; memcpy(&hs, &half, 4);
+        ((void (__cdecl*)(DWORD, BYTE*, BYTE*, DWORD, DWORD, DWORD, DWORD, int, DWORD, int, int, DWORD*))0x40BB00)
+            (tex, out, out + 0xC, hs, surf, obj, b7, id, b9, 1, 1, light);
+        ok = 1;
+    } __except (1) { static int ex = 0; if (ex++ < 3) Log("gun wall blood: stamp raised an exception - skipped"); }
+    return ok;
+}
+static void GunWallBlood(DWORD victim, const float* pos, const float* dir)
+{
+    static DWORD lastAll = 0; static DWORD vic[8] = { 0 }, vicT[8] = { 0 }; static int vicN[8] = { 0 };
+    DWORD now = GetTickCount();
+    if (now - lastAll < 120) return;
+    int slot = -1, oldest = 0;
+    for (int i = 0; i < 8; ++i) { if (vic[i] == victim) { slot = i; break; } if (vicT[i] < vicT[oldest]) oldest = i; }
+    if (slot < 0) { slot = oldest; vic[slot] = victim; vicT[slot] = now; vicN[slot] = 0; }
+    if (now - vicT[slot] > 1000) { vicT[slot] = now; vicN[slot] = 0; }
+    if (vicN[slot] >= 6) return;
+    float len = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+    if (len < 0.01f || len > 1000.0f) return;
+    float d[3] = { dir[0] / len, dir[1] / len, dir[2] / len };
+    static float from[3], to[3]; static BYTE out[256];
+    for (int k = 0; k < 3; ++k) { from[k] = pos[k] + d[k] * 0.35f; to[k] = pos[k] + d[k] * g_gunWallRange; }
+    char hit = 0;
+    __try { ((void (__cdecl*)())0x495310)(); hit = ((char (__cdecl*)(float*, float*, BYTE*, int))0x544240)(from, to, out, 0); }
+    __except (1) { hit = 0; }
+    lastAll = now;
+    if (!hit) { ++g_gunWallMiss; return; }
+    __try {                                                                                // never paint a character
+        DWORD obj = ((DWORD (__cdecl*)(DWORD))0x4A9460)(*(DWORD*)(out + 0x2C));
+        if (obj && (obj == victim || *(volatile int*)(obj + 0x10) == *(volatile int*)(victim + 0x10))) { ++g_gunWallMiss; return; }
+    } __except (1) { return; }
+    float* hp = (float*)out; float* nrm = (float*)(out + 0xC);
+    float dx = hp[0] - pos[0], dy = hp[1] - pos[1], dz = hp[2] - pos[2];
+    float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+    float fall = dist <= 0.8f ? 1.0f : dist >= g_gunWallRange ? 0.6f : 1.0f - 0.4f * (dist - 0.8f) / (g_gunWallRange - 0.8f);
+    float half = (0.10f + (rand() % 100) * 0.0010f) * fall * g_gunWallSize;              // 0.10 - 0.20 m
+    static const int kWall[8] = { 0, 1, 2, 4, 6, 7, 8, 11 };
+    int n = 0, tx;
+    if (nrm[1] > 0.7f) tx = (rand() & 1) ? 5 : TX_SPLASH;                                   // floor: drops / splash
+    else tx = kWall[rand() % 8];
+    n += WallStamp(SpatTex(tx), out, half);
+    if (n && nrm[1] <= 0.7f && rand() % 3 == 0) n += WallStamp(SpatTex(TX_STREAK), out, half * 0.8f);   // spray streak
+    if (n && fabsf(nrm[1]) < 0.5f && rand() % 4 == 0) {                                     // steep wall: a run-down drip
+        float keep[3] = { hp[0], hp[1], hp[2] };
+        hp[1] -= half * 0.6f;
+        n += WallStamp(SpatTex(TX_DRIP), out, half * 0.6f);
+        hp[0] = keep[0]; hp[1] = keep[1]; hp[2] = keep[2];
+    }
+    if (n && dist < 1.2f && DropMakersFree() > 3) {
+        float p[3] = { hp[0] - d[0] * 0.05f, hp[1] - d[1] * 0.05f, hp[2] - d[2] * 0.05f };
+        FreeDrops(p, 2 + rand() % 2, 15);
+    }
+    if (n) { ++vicN[slot]; g_gunWallStamps += 1; } else ++g_gunWallMiss;
+    if (g_gunWallLog && (g_gunWallStamps + g_gunWallMiss) % 25 == 1)
+        Log("gun wall blood: %ld stamped, %ld no wall in reach (calls path A %ld / B %ld); last %.2f m away, normal %.2f %.2f %.2f, half %.2f, %d splats",
+            g_gunWallStamps, g_gunWallMiss, g_gunWallCalls[0], g_gunWallCalls[1], dist, nrm[0], nrm[1], nrm[2], half, n);
+}
+static int __cdecl Hook_GunMarkA(DWORD v, float* pos, BYTE* shot, DWORD a, DWORD b)
+{
+    int r = ((BodyMark_t)0x41F360)(v, pos, shot, a, b);
+    ++g_gunWallCalls[0];
+    if (g_gunWall && pos && shot) __try { GunWallBlood(v, pos, (float*)(shot + 0x18)); } __except (1) {}
+    return r;
+}
+static int __cdecl Hook_GunMarkB(DWORD v, float* pos, BYTE* shot, DWORD a, DWORD b)
+{
+    int r = ((BodyMark_t)0x41F360)(v, pos, shot, a, b);
+    ++g_gunWallCalls[1];
+    if (g_gunWall && pos && shot) __try { GunWallBlood(v, pos, (float*)(shot + 0x18)); } __except (1) {}
+    return r;
+}
+static void GunWallInstall(const char* ini)
+{
+    char v[32];
+    g_gunWall = GetPrivateProfileIntA("Gore", "GunfireWallBlood", 1, ini) ? 1 : 0;
+    GetPrivateProfileStringA("Gore", "GunWallBloodSize", "1.0", v, sizeof(v), ini); g_gunWallSize = (float)atof(v);
+    if (g_gunWallSize < 0.2f) g_gunWallSize = 0.2f; if (g_gunWallSize > 4.0f) g_gunWallSize = 4.0f;
+    GetPrivateProfileStringA("Gore", "GunWallBloodRange", "2.5", v, sizeof(v), ini); g_gunWallRange = (float)atof(v);
+    if (g_gunWallRange < 1.0f) g_gunWallRange = 1.0f; if (g_gunWallRange > 6.0f) g_gunWallRange = 6.0f;
+    g_gunWallLog = GetPrivateProfileIntA("Developer", "GunWallLog", 0, ini) ? 1 : 0;
+    PatchCall(0x41FE90, (void*)Hook_GunMarkA, 0x41F360);   // always hooked; the switch is read per hit
+    PatchCall(0x500EBD, (void*)Hook_GunMarkB, 0x41F360);
+    Log("gun wall blood: %s (size x%.2f, reach %.1f m)", g_gunWall ? "on" : "off (retail)", g_gunWallSize, g_gunWallRange);
+}
+static bool HookBone(DWORD ent, const char* bone, float upOff, float fwdOff, float* out);
+static void GunPoolPush(const float* head, DWORD room, DWORD corpse, DWORD due);   // v1.144
+extern bool g_boneRaw;
+struct SplatSpot { float p[3]; DWORD due; };
+static SplatSpot g_splat[24]; static int g_splatN = 0;
+static int g_splatLogs = 0;
+// ---- v1.70 (user, Nov 24): the stump keeps bleeding once the headless body has come to rest - a few spurts from the
+// neck over ~6 s, each weaker and further apart, each with a few drops (a small fresh pool where the stump points).
+// [Gore] StumpBleed. Registered at the head gib (Hook_HeadDrops, type 5), run by GibBloodTick.
+static int g_stumpBleed = 1;
+struct StumpBleed { DWORD handle, start, still, next; float last[3]; int n; bool rest, hadRag; };
+static StumpBleed g_stumpList[8]; static int g_stumpN = 0;
+static int g_spurtId = -2, g_spurtLogs = 0;
+static void StumpRegister(DWORD handle)
+{
+    if (!g_stumpBleed || !handle) return;
+    for (int i = 0; i < g_stumpN; ++i) if (g_stumpList[i].handle == handle) return;
+    if (g_stumpN >= 8) return;
+    StumpBleed& s = g_stumpList[g_stumpN++];
+    s.handle = handle; s.start = s.still = GetTickCount(); s.next = 0; s.n = 0; s.rest = false; s.hadRag = false;
+    s.last[0] = s.last[1] = s.last[2] = 0;
+}
+static const DWORD kSpurtGap[5] = { 0, 900, 1900, 3100, 4600 };
+static bool StumpSpurt(DWORD corpse, int n)
+{
+    // v1.72 (user: 1.70 spurts floated off the body / came out inside it / between the legs, with ragdolls OFF too):
+    // qk_gullet has its spray position authored INTO the effect for a standing lift-and-shoot victim, so on a body
+    // lying down it lands in the legs / the floor. Now the gib pieces' own blood_spray (sprays where it is placed,
+    // effect id [0x6B6A04]) on the neck point, plus the blood_hit_0 burst on the first spurt.
+    if (*(volatile int*)0x666DF8 >= 0x38) return false;                 // keep 8 of the 64 effect slots free
+    if (g_spurtId == -2) {
+        g_spurtId = *(volatile int*)0x6B6A04;                             // blood_spray (the gib pieces' trail)
+        if (g_spurtId <= 0) g_spurtId = ((int (__cdecl*)(const char*))0x40E440)("blood_spray");
+        if (g_burstId == -2) g_burstId = ((int (__cdecl*)(const char*))0x40E440)("blood_hit_0");
+        Log("gore: stump bleed - spurt effect blood_spray id %d, burst blood_hit_0 id %d", g_spurtId, g_burstId);
+    }
+    if (g_spurtId < 0) return false;
+    // v1.136 (Deck 1.134: "the blood burst firing off inside the lower parts of bodies after a head pop"; log: rest found
+    // with the head bone 19 cm over the floor = right): the spurts were glued to the neck ATTACH POINT, which on a body
+    // that has lain down (ragdoll or death anim) resolves into the lower body. They now go to a WORLD spot read from the
+    // bones the same moment: the neck = head bone a quarter of the way toward spine1 (the stump end), not attached.
+    float hp[3], sp[3], np[3];
+    // v1.137 (Deck 1.136 screens: the spurts still float beside the hips): the bones are read BOTH ways - raw (the matrices
+    // as the game last drew them) and re-evaluated (0x529800 = pose from the animation tracks, which after a ragdoll may
+    // be the death animation's pose, not the fallen body). If they disagree by > 15 cm the raw read is used.
+    float hr[3], hu[3];
+    g_boneRaw = true; bool okR = HookBone(corpse, "male-head", 0, 0, hr); g_boneRaw = false;
+    bool okU = HookBone(corpse, "male-head", 0, 0, hu);
+    if (!okR && !okU) return false;
+    float dd = okR && okU ? sqrtf((hr[0]-hu[0])*(hr[0]-hu[0]) + (hr[1]-hu[1])*(hr[1]-hu[1]) + (hr[2]-hu[2])*(hr[2]-hu[2])) : 0;
+    bool useRaw = okR && (!okU || dd > 0.15f);
+    if (n == 0 && g_spurtLogs < 10) Log("gore: stump bleed - head bone raw %.2f %.2f %.2f / evaluated %.2f %.2f %.2f (%.2f m apart) -> %s",
+                                        hr[0], hr[1], hr[2], hu[0], hu[1], hu[2], dd, useRaw ? "raw" : "evaluated");
+    for (int k = 0; k < 3; ++k) hp[k] = useRaw ? hr[k] : hu[k];
+    g_boneRaw = useRaw; bool okS = HookBone(corpse, "male-spine1", 0, 0, sp); g_boneRaw = false;
+    if (okS) for (int k = 0; k < 3; ++k) np[k] = hp[k] + 0.25f * (sp[k] - hp[k]);
+    else for (int k = 0; k < 3; ++k) np[k] = hp[k];
+    float body[3]; for (int k = 0; k < 3; ++k) body[k] = *(volatile float*)(corpse + 0x1C + 4 * k);
+    float bx = np[0] - body[0], by = np[1] - body[1], bz = np[2] - body[2];
+    if (bx * bx + by * by + bz * bz > 9.0f) return false;                // bone read not near the body: no spurt
+    // v1.144 (user, 1.142 screens: the spurts / burst float above the stump - "looks strange"; picked: pool only): no spurts,
+    // no burst, no drops. One blood pool (ec_bloodpool, the gun-kill pool) spreads from the neck spot on the floor,
+    // re-spawned like the gun pool (5 x 20 s). Floor = the Punisher's feet when near, else 19 cm under the neck.
+    // v1.146 (user picked "a few drops" - the particle pool cannot sit right at awkward angles): only the game's own
+    // blood drops fall from the neck and leave floor splats where they land (always on the surface). 4 small waves
+    // over ~5 s, fewer each time; no spray, no burst, no pool.
+    static const int kDropN[4] = { 4, 3, 2, 2 };
+    if (DropMakersFree() > 2) FreeDrops(np, kDropN[n < 4 ? n : 3], 25);
+    if (g_spurtLogs++ < 10) Log("gore: stump bleed - drops %d from the neck %.2f %.2f %.2f (head bone %.2f %.2f %.2f, body %.2f %.2f %.2f)",
+                                kDropN[n < 4 ? n : 3], np[0], np[1], np[2], hp[0], hp[1], hp[2], body[0], body[1], body[2]);
+    return true;
+}
+static void StumpBleedTick(DWORD now)
+{
+    for (int i = 0; i < g_stumpN; ) {
+        StumpBleed& s = g_stumpList[i];
+        bool drop = now - s.start > 25000;                               // v1.71: a ragdoll may take up to ~10 s to end
+        __try {
+            DWORD c = drop ? 0 : ((DWORD (__cdecl*)(DWORD))0x4A8D20)(s.handle);
+            if (!c) drop = true;
+            else if (!s.rest) {
+                // v1.71 (Deck screens: spurts between the legs / inside the body / under the floor): while a ragdoll moves
+                // the body, its pose (bones, neck point) is NOT updated - only the physics pieces move - so wait until the
+                // game ends the ragdoll (+0x294 slot back to -1 after it had one: 0x552F40 copies the pose back, 0x415DA0),
+                // then the head bone must be still for 500 ms. No ragdoll at all (death animation only): after 3.5 s.
+                int slot = *(volatile int*)(c + 0x294);
+                if (slot != -1) { s.hadRag = true; s.still = now; }
+                else if (s.hadRag || now - s.start > 3500) {
+                    float p[3];
+                    if (!HookBone(c, "male-head", 0, 0, p)) for (int k = 0; k < 3; ++k) p[k] = *(volatile float*)(c + 0x1C + 4 * k);
+                    float dx = p[0] - s.last[0], dy = p[1] - s.last[1], dz = p[2] - s.last[2];
+                    if (dx * dx + dy * dy + dz * dz > 0.0004f) { s.still = now; for (int k = 0; k < 3; ++k) s.last[k] = p[k]; }
+                    else if (now - s.still > 500 && now - s.start > 1200) {
+                        s.rest = true; s.next = now + 250;
+                        if (g_spurtLogs < 10) Log("gore: stump bleed - corpse %08X at rest after %u ms (ragdoll %s), neck at %.2f %.2f %.2f",
+                                                  c, now - s.start, s.hadRag ? "ended" : "none", p[0], p[1], p[2]);
+                    }
+                }
+            } else if ((int)(now - s.next) >= 0) {
+                if (StumpSpurt(c, s.n)) ++s.n;
+                if (s.n >= 4) drop = true;                          // v1.146: 4 drop waves
+                else s.next = now + (kSpurtGap[s.n] - kSpurtGap[s.n - (s.n > 0 ? 1 : 0)]) + (s.n == 0 ? 300 : 0);
+            }
+        } __except (1) { drop = true; }
+        if (drop) { g_stumpList[i] = g_stumpList[--g_stumpN]; continue; }
+        ++i;
+    }
+}
+static DWORD FindChipper(const float* at, float maxD);   // v1.107 (wood chipper, below)
+static void ChipperToWorld(DWORD c, const float* l, float* w);
+extern int g_envKillBlood;
+static int __cdecl Hook_HeadDrops(DWORD handle, int point, float* pos, int count, int ms, DWORD factor, int type)
+{
+    Drops_t orig = (Drops_t)0x41F5C0;
+    if (type == 5) StumpRegister(handle);                                // v1.70
+    if (!g_headSplatter || type != 5 || !pos) return orig(handle, point, pos, count, ms, factor, type);
+    int r = 0;
+    __try {
+        // v1.67 (Deck log: "12 spots around 0.00 0.00 0.00"): pos is still empty here - the drop maker places its
+        // drops from handle + point itself. The head is found on the corpse instead (head bone, else body + 1.5 m).
+        float c[3] = { pos[0], pos[1], pos[2] };
+        if (fabsf(c[0]) + fabsf(c[1]) + fabsf(c[2]) < 0.01f) {
+            DWORD corpse = ((DWORD (__cdecl*)(DWORD))0x4A8D20)(handle);
+            if (!corpse) return orig(handle, point, pos, count, ms, factor, type);
+            float body[3]; for (int k = 0; k < 3; ++k) body[k] = *(volatile float*)(corpse + 0x1C + 4 * k);
+            bool ok = HookBone(corpse, "male-head", 0, 0, c);
+            float dx = c[0] - body[0], dy = c[1] - body[1], dz = c[2] - body[2];
+            if (!ok || dx * dx + dy * dy + dz * dz > 9.0f)                   // no head bone / not near the body
+                for (int k = 0; k < 3; ++k) c[k] = body[k] + (k == 1 ? 1.5f : 0.0f);
+        }
+        r = orig(handle, point, pos, count / 4 > 2 ? count / 4 : 2, ms, factor, type);          // the neck puddle
+        // v1.107 (Deck 1.105: round blood spots on the chipper's top / sides): during the chipper death the head is
+        // inside the machine and the 12 spots (up to 0.75 m around it) landed on the casing - at a chipper they go
+        // in front of the opening instead
+        if (DWORD ch = g_envKillBlood ? FindChipper(c, 1.5f) : 0) { float f[3] = { 0, 0.30f, 2.15f }; ChipperToWorld(ch, f, c); }
+        DWORD now = GetTickCount(); int n = 0;
+        for (int i = 0; i < 12 && g_splatN < 24; ++i, ++n) {
+            float a = ChunkRand(0.0f, 6.2832f), d = 0.1f + 0.65f * sqrtf(ChunkRand(0.0f, 1.0f));
+            SplatSpot& s = g_splat[g_splatN++];
+            s.p[0] = c[0] + cosf(a) * d; s.p[1] = c[1] + ChunkRand(-0.05f, 0.15f); s.p[2] = c[2] + sinf(a) * d;
+            s.due = now + i * 15;
+        }
+        if (g_splatLogs++ < 10) Log("gore: head pop blood - splatter: %d spots around %.2f %.2f %.2f + neck puddle (%d of %d; drop makers free %d)",
+                                    n, c[0], c[1], c[2], count / 4, count, DropMakersFree());
+    } __except (1) { Log("gore: head pop splatter raised an exception"); }
+    return r;
+}
+struct BleedPiece { DWORD obj, handle, start, lastMove, nextDrip; float last[3]; bool moved, landed; int drips; };
+static BleedPiece g_bleed[24]; static int g_bleedN = 0;
+static int g_bleedLogs = 0, g_landLogs = 0;
+static void BleedTrack(DWORD obj)
+{
+    if (!g_pieceBlood || !obj || g_bleedN >= 24) return;
+    __try {
+        BleedPiece& b = g_bleed[g_bleedN];
+        b.obj = obj; b.handle = *(volatile DWORD*)(obj + 0x14); b.start = b.lastMove = GetTickCount(); b.nextDrip = b.start + 60;
+        for (int k = 0; k < 3; ++k) b.last[k] = *(volatile float*)(obj + 0x1C + 4 * k);
+        b.moved = b.landed = false; b.drips = 0;
+        if (g_bleedLogs++ < 4) Log("gore: gib piece %08X handle %08X tracked at %.2f %.2f %.2f", obj, b.handle, b.last[0], b.last[1], b.last[2]);
+        ++g_bleedN;
+    } __except (1) {}
+}
+// ---- v1.76 (user, Nov 25): DEATH VARIETY ([Gore] DeathVariety, Extended Cut preset) - every new body (gunfire and
+// standard quick kills) gets one of: the game's own way / death animation only / ragdoll at once / death animation
+// then ragdoll at a random moment. While the death animation plays, a body touching a WALL or object goes limp at
+// once (no sliding through it): the game's own contact query 0x5420B0(corpse, &normal) (the corpse update uses it to
+// slide the body along walls, 0x4126A5); a contact whose normal is not mostly up (= not the floor) -> ragdoll.
+// Ragdoll start = 0x552010(corpse, priority 1, -1). "Animation only" = corpse +0x664 |= 0x20000 (the game's own
+// "no ragdoll at the end" bit, set at 0x412270 when a ragdoll comes too late). Not touched: environment kills /
+// interrogation deaths (an interrogation or env kill running, or a male_ek_ / male_it_ / int_ death animation),
+// hostage deaths (male_hs_), bodies the game marks no-ragdoll (0x20000 / 0x40000), corpses already ragdolling.
+// Corpse pool: 64 x 0x668 at 0x6285A0, in use = vtable 0x5FF528; +0x294 ragdoll slot (-1 none), +0x234 physics body.
+static int g_deathVariety = 0;
+static int g_killTestVk = 0;                 // [Developer] KillTestKey: kills the nearest enemy (PC test rig)
+static int g_loadPosVk = 0;                  // [Developer] LoadPositionKey: Load position (PC test rig)
+static void LoadPosition();
+struct DvBody { DWORD corpse, handle, born, at; int kind; bool done; int touch; };   // v1.113: touch = frames in wall contact
+static int g_dvPoseShare = 45;               // v1.113: [Gore] DeathPoseShare - % of gunfire deaths that keep their death pose
+static int g_dvCount[4] = { 0, 0, 0, 0 }, g_dvWall = 0, g_dvRandom = 0, g_dvTotal = 0;
+static DvBody g_dv[64]; static int g_dvN = 0;
+static int g_dvLogs = 0;
+static DWORD g_dvSeen[64];                   // handle of the body already decided, per corpse pool slot
+static const char* kDvNames[] = { "game's own", "animation only", "ragdoll at once", "animation then ragdoll" };
+static bool DvRagdoll(DWORD c, const char* why)
+{
+    __try {
+        *(volatile DWORD*)(c + 0x664) &= ~0x20000u;
+        char ok = ((char (__cdecl*)(DWORD, int, int))0x552010)(c, 1, -1);
+        if (g_dvLogs++ < 40) Log("death variety: corpse %08X ragdoll (%s) -> %s", c, why, ok ? "yes" : "no slot");
+        return ok != 0;
+    } __except (1) { return true; }
+}
+static void DeathVarietyTick()
+{
+    if (!g_deathVariety) { g_dvN = 0; return; }
+    DWORD now = GetTickCount();
+    bool special = false;
+    __try { special = *(volatile DWORD*)kCurrentInterrogation != 0 || *(volatile DWORD*)0x7D112C != 0; } __except (1) {}
+    // new bodies
+    for (int i = 0; i < 64; ++i) {
+        DWORD c = 0x6285A0 + i * 0x668;
+        __try {
+            if (*(volatile DWORD*)c != 0x5FF528) continue;
+            DWORD h = *(volatile DWORD*)(c + 0x14);
+            if (g_dvSeen[i] == h || g_dvN >= 64) continue;   // each body is decided once (was re-rolled after 15 s)
+            g_dvSeen[i] = h;
+            DvBody& b = g_dv[g_dvN++]; b.corpse = c; b.handle = h; b.born = now; b.done = false; b.kind = 0; b.at = 0; b.touch = 0;
+            char anim[32]; CorpseAnimName(c, anim, sizeof(anim));
+            DWORD fl = *(volatile DWORD*)(c + 0x664);
+            bool skip = special || strstr(anim, "pnsh_") || strstr(anim, "_ek_") ||   /* v1.113: never Frank's own death */ strstr(anim, "_it_") || strstr(anim, "int_") || strstr(anim, "_hs_") ||
+                        (fl & 0x40000) || ((fl & 0x20000) && !(fl & 0x80000)) || *(volatile int*)(c + 0x294) != -1;   // 0x80000 = the game's ragdoll start failed: we try again
+            bool qk = strstr(anim, "_qk_") || strstr(anim, "male_sm_");
+            if (skip) { b.done = true; if (g_dvLogs++ < 40) Log("death variety: corpse %08X '%s' - left as the game does it (flags %08X, slot %d, special %d)", c, anim, fl, *(volatile int*)(c + 0x294), special ? 1 : 0); continue; }
+            int r = rand() % 100;
+            // v1.87 (Deck: two armless men kept running, never fell): 'animation only' was picked for
+            // male_flee_noarms (a RUNNING LOOP). Now 'animation only' only for real death / quick-kill animations
+            // (_dth_ / _qk_); anything else (flee, noarms, stagger) runs and then collapses at a random moment.
+            bool realDeath = strstr(anim, "_dth_") || strstr(anim, "_qk_");
+            if (strstr(anim, "male_sm_")) b.kind = 0;                          // slaughter deaths - the game's own
+            else if (!realDeath) b.kind = 3;
+            else if (qk) b.kind = r < 60 ? 0 : 1;
+            // v1.113 (user, Deck: "enemies still tend to fall to ragdoll fast and very rarely did I see enemies fall to
+            // their no ragdoll poses"): was 15 game / 25 pose / 20 ragdoll at once / 40 anim then ragdoll after
+            // 0.25 - 1.35 s. Now 10 / DeathPoseShare (45) / 10 / rest, the late ragdoll after 0.7 - 2.5 s.
+            else {
+                int pose = g_dvPoseShare < 0 ? 0 : g_dvPoseShare > 90 ? 90 : g_dvPoseShare;
+                b.kind = r < 10 ? 0 : r < 10 + pose ? 1 : r < 20 + pose ? 2 : 3;
+            }
+            if (b.kind == 1) *(volatile DWORD*)(c + 0x664) |= 0x20000;
+            if (b.kind == 3) b.at = now + 700 + rand() % 1800;
+            ++g_dvCount[b.kind]; ++g_dvTotal;
+            if (g_dvTotal % 10 == 0) Log("death variety so far: %d bodies - game's own %d, death pose %d, ragdoll at once %d, animation then ragdoll %d (late ragdoll %d, wall / object %d)",
+                g_dvTotal, g_dvCount[0], g_dvCount[1], g_dvCount[2], g_dvCount[3], g_dvRandom, g_dvWall);
+            if (b.kind == 0) b.done = true;
+            if (g_dvLogs++ < 40) Log("death variety: corpse %08X '%s' -> %s", c, anim, kDvNames[b.kind]);
+        } __except (1) {}
+    }
+    // running bodies
+    for (int i = 0; i < g_dvN; ) {
+        DvBody& b = g_dv[i]; bool drop = false;
+        __try {
+            DWORD c = b.corpse;
+            if (*(volatile DWORD*)c != 0x5FF528 || *(volatile DWORD*)(c + 0x14) != b.handle) drop = true;
+            else if (!b.done) {
+                if (*(volatile int*)(c + 0x294) != -1) b.done = true;            // already a ragdoll (hit, push, trigger)
+                else if (b.kind == 2) b.done = DvRagdoll(c, "at once");
+                else {
+                    if (b.kind == 3 && (int)(now - b.at) >= 0) { b.done = DvRagdoll(c, "random moment"); if (b.done) ++g_dvRandom; }
+                    if (!b.done && *(volatile DWORD*)(c + 0x234) && now - b.born > 250) {   // touching a wall / object?
+                        float n[4] = { 0, 0, 0, 0 };
+                        char hit = ((char (__cdecl*)(DWORD, float*))0x5420B0)(c, n);
+                        // v1.113: 3 frames in a row (a single brush against stairs / the floor edge kept turning
+                        // death poses into ragdolls)
+                        if (hit && n[1] < 0.6f && n[1] > -0.6f) { if (++b.touch >= 3) { b.done = DvRagdoll(c, "touching a wall / object"); if (b.done) ++g_dvWall; } }
+                        else b.touch = 0;
+                    }
+                    if (now - b.born > 12000) b.done = true;
+                }
+            }
+        } __except (1) { drop = true; }
+        if (drop || (b.done && now - b.born > 15000)) { g_dv[i] = g_dv[--g_dvN]; continue; }
+        ++i;
+    }
+}
+// v1.76 ragdoll limit fixes (notes\RAGDOLL_SLOTS_RELOCATION_2026-11-25.md - moving the 3-slot array = ~363 sites, not
+// done): (1) no "2 new ragdolls per frame" limit (0x552018 cmp eax, 1 -> 0x7F); (2) a body that missed a slot (+0x664
+// 0x80000) gets one as soon as a slot frees up; (3) a still-twitching ragdoll is fixed after 5 s instead of 10 (the
+// settle compare 0x552F91 reads our float, not the shared 10.0 at 0x5F5300). [Gore] RagdollFixes=1.
+static int g_ragFixes = 1; static float g_ragSettle = 5.0f; static int g_ragRetried = 0;
+static void RagdollRetryTick()
+{
+    if (!g_ragFixes) return;
+    static DWORD last = 0; DWORD now = GetTickCount();
+    if (now - last < 250) return; last = now;
+    __try {
+        int busy = 0; for (int s = 0; s < 3; ++s) if (*(volatile DWORD*)(0x10FE938 + s * 0x730)) ++busy;
+        if (busy >= 3) return;
+        for (int i = 0; i < 64; ++i) {
+            DWORD c = 0x6285A0 + i * 0x668;
+            if (*(volatile DWORD*)c != 0x5FF528) continue;
+            DWORD fl = *(volatile DWORD*)(c + 0x664);
+            if (!(fl & 0x80000) || (fl & 0x20000) || *(volatile int*)(c + 0x294) != -1) continue;
+            char ok = ((char (__cdecl*)(DWORD, int, int))0x552010)(c, 1, -1);
+            if (ok) { *(volatile DWORD*)(c + 0x664) &= ~0x80000u; if (g_ragRetried++ < 20) Log("ragdoll: corpse %08X got a slot late (it had missed one)", c); }
+            return;                                                      // one per check
+        }
+    } __except (1) {}
+}
+// v1.99 (PC rig): [Developer] FetchEnemyKey - the nearest living man is put 1 m in front of Frank, his back to him,
+// for a few frames (same 3 position copies as the teleport), so the rig can grab a human shield and test
+// environment kills (tiki torch / meat hook) without walking to anyone. PC rig only (no menu row).
+static int g_fetchVk = 0;
+static void FetchEnemyTick()
+{
+    static DWORD obj = 0; static int frames = 0; static bool was = false;
+    if (!g_fetchVk) return;
+    bool k = (GetAsyncKeyState(g_fetchVk) & 0x8000) != 0;
+    __try {
+        DWORD pl = *(volatile DWORD*)0x6B70FC; if (!pl) { obj = 0; frames = 0; was = k; return; }
+        if (k && !was) {
+            float pp[3] = { *(volatile float*)(pl + 0x1C), *(volatile float*)(pl + 0x20), *(volatile float*)(pl + 0x24) };
+            DWORD best = 0; float bd = 1e9f;
+            int guard = 0;   // v1.99c: the character list (as the pistol mode) - the object table missed Zoo thugs
+            for (DWORD o = *(volatile DWORD*)0x6CD870; o && o != 0x6CD638 && guard < 300; o = *(volatile DWORD*)(o + 0x238), ++guard) {
+                if (o == pl || *(volatile int*)(o + 0x10) != 0 || *(volatile int*)(o + 0xDC) == 4) continue;
+                if (*(volatile DWORD*)(o + 0xB08) & 0x100000) continue;          // dead
+                float dx = *(volatile float*)(o + 0x1C) - pp[0], dy = *(volatile float*)(o + 0x20) - pp[1], dz = *(volatile float*)(o + 0x24) - pp[2];
+                float d = dx * dx + dy * dy + dz * dz; if (d < bd) { bd = d; best = o; }
+            }
+            if (best) {   // v1.99b: a moved man stood frozen and could not be grabbed -> move FRANK 0.8 m behind him instead
+                const volatile float* em = (const volatile float*)(best + 0x28);
+                float fx = em[6], fz = em[8], l = sqrtf(fx * fx + fz * fz); if (l < 0.01f) { fx = 0; fz = 1; l = 1; }
+                g_tpPos[0] = *(volatile float*)(best + 0x1C) - fx / l * 0.8f; g_tpPos[1] = *(volatile float*)(best + 0x20);
+                g_tpPos[2] = *(volatile float*)(best + 0x24) - fz / l * 0.8f;
+                for (int i = 0; i < 9; ++i) g_tpRot[i] = em[i];
+                g_tpFrames = 6; g_tpDirty = true;
+                Log("fetch enemy: player moved behind %08X (%.1f m away, at %.2f %.2f %.2f)", best, sqrtf(bd), g_tpPos[0], g_tpPos[1], g_tpPos[2]);
+            }
+            else Log("fetch enemy: nobody alive found");
+        }
+        was = k;
+    } __except (1) { obj = 0; frames = 0; Log("fetch enemy: write failed"); }
+}
+static void ChipperTick();   // v1.101 (wood chipper, below)
+static void DestroyLogInstall();
+static void KillTestTick()
+{
+    FetchEnemyTick();                                                // v1.99 rig
+    if (g_loadPosVk) {
+        static bool lw = false; bool lk = (GetAsyncKeyState(g_loadPosVk) & 0x8000) != 0;
+        if (lk && !lw) LoadPosition();
+        lw = lk;
+    }
+    if (!g_killTestVk) return;
+    static bool was = false;
+    bool k = (GetAsyncKeyState(g_killTestVk) & 0x8000) != 0;
+    if (k && !was) {
+        __try {
+            DWORD pl = *(volatile DWORD*)0x6B70FC; if (!pl) { was = k; return; }
+            float pp[3] = { *(volatile float*)(pl + 0x1C), *(volatile float*)(pl + 0x20), *(volatile float*)(pl + 0x24) };
+            DWORD best = 0; float bd = 1e9f;
+            for (int i = 0; i < 0x800; ++i) {
+                DWORD o = *(volatile DWORD*)(0x76DAE8 + i * 4);
+                if (!o || o == pl || *(volatile int*)(o + 0x10) != 0) continue;            // type 0 = entity
+                if (*(volatile float*)(o + 0x288) <= 0) continue;                         // alive
+                float dx = *(volatile float*)(o + 0x1C) - pp[0], dy = *(volatile float*)(o + 0x20) - pp[1], dz = *(volatile float*)(o + 0x24) - pp[2];
+                float d = dx * dx + dy * dy + dz * dz;
+                if (d < bd) { bd = d; best = o; }
+            }
+            {   // v1.99c: the man in Frank's hands first (shield / interrogation victim, +0x878)
+                int sh = *(volatile int*)(pl + 0x878); DWORD so = sh && sh != -1 ? ((DWORD (__cdecl*)(int))0x4A8D20)(sh) : 0;
+                if (so && so != pl && *(volatile int*)(so + 0x10) == 0) { best = so; bd = 0; }
+            }
+            if (best) {
+                Log("kill test: entity %08X at %.2f %.2f %.2f (%.1f m), health %.1f", best, *(volatile float*)(best + 0x1C),
+                    *(volatile float*)(best + 0x20), *(volatile float*)(best + 0x24), sqrtf(bd), *(volatile float*)(best + 0x288));
+                float dmg = 5000.0f;
+                DWORD r = ((DWORD (__cdecl*)(DWORD, float, DWORD, DWORD, DWORD, DWORD, DWORD))0x420BB0)(
+                    best, dmg, 0, *(volatile DWORD*)(pl + 0x14), 0, 0, 0);
+                Log("kill test: damage -> %u, health now %.1f", r, *(volatile float*)(best + 0x288));
+            } else Log("kill test: no living enemy found");
+        } __except (1) { Log("kill test: raised an exception"); }
+    }
+    was = k;
+}
+// ---- v1.77 (user, Nov 25: "that reticle looks like the early reticle in the beta footage"): [Beta] Reticle2004 -
+// the cut pistol-slaughter crosshair slaughter_ret.tga (mini.vpp always_loaded, handle [0x620700], today only the
+// menu cursor) as the normal aiming crosshair. weapons.tbl "$Reticle Bitmap:" / "$Locked Reticle Bitmap:" are loaded
+// by 0x4FF63B into the weapon records (base 0x8017C8, 0x1D0 each, count [0x8017B8]) at +0x70 / +0x74. Weapons with
+// the plain circle ret_main.tga (the most common +0x70) and the over-an-enemy ret_set.tga (most common +0x74) get the
+// 2004 picture; melee X / turret circles stay. Off again = the saved handles go back.
+static int g_reticle2004 = 0; static float g_retHybridScale = 1.0f;   // v1.89: [Beta] Reticle2004RingSize
+static float g_retTickLen = 1.4f;                                   // v1.96: [Beta] Reticle2004TickLength
+static float g_retTickOut = 6.0f;                                   // v1.110: [Beta] Reticle2004TickOut (texels of 32)
+static int g_retMain = -1, g_retSet = -1, g_retApplied = 0;
+static void PsCall(DWORD at, void* fn);
+static int RetMode(int off)
+{
+    int n = *(volatile int*)0x8017B8; if (n <= 0 || n > 64) return -1;
+    int best = -1, bestC = 0;
+    for (int i = 0; i < n; ++i) {
+        int v = *(volatile int*)(0x8017C8 + i * 0x1D0 + off); if (v < 0) continue;
+        int c = 0; for (int k = 0; k < n; ++k) if (*(volatile int*)(0x8017C8 + k * 0x1D0 + off) == v) ++c;
+        if (c > bestC) { bestC = c; best = v; }
+    }
+    return best;
+}
+// v1.89 (user, Nov 25: shotguns are the only guns that get it; the 2004 footage shows "a hybrid of the normal
+// crosshair and the circle without the 4 ticks", the ticks stay put while the normal crosshair moves): the reticle
+// draw 0x4C5C80 has TWO kinds. Weapon reticle type ([weapon def +4]+0x64) 0 / 1 = the normal 4 BARS
+// (reticle_hor_bar / reticle_vert_bar, [0x667384] / [0x667388], spread [0x7D110C] grows when firing, 0x4C6922..
+// 0x4C6AA7); others (the shotguns) = the weapons.tbl picture ret_main.tga, which Reticle2004 swaps. [Beta]
+// Reticle2004Hybrid=1: with Reticle2004 on, the bar guns keep their moving bars and also get the slaughter_ret
+// ring WITHOUT its 4 ticks (drawn in 7 pieces around them) - after the last bar (call at 0x4C6AA2), centre =
+// EBX (x) / EBP (y) of the bar code, bar thickness [0x7D1100].
+static int g_retHybrid = 3, g_retHybLog = 0; static DWORD g_barTarget = 0x510C20, g_barRet = 0;   // v1.93: 1 = circle + dot, 2 = v1.89 ring, 3 = shotgun picture + moving ticks (v1.108 default), 0 = off
+static int g_barArg[4][4]; static DWORD g_barSeen = 0;   // v1.109: the bars the game was about to draw (x, y, w, h)
+static float g_retCx = 0, g_retCy = 0;                    // v1.111: the crosshair centre (last frame)
+// v1.111: the shotgun's 2004 picture, whole, the way the game draws it for the shotguns (0x4C6B41: one draw at the
+// bitmap's size) - called just before the game's first bar draw, so the bars (the retail ticks) end up on top
+// v1.120 (user, Nov 29, mock-up C: "the normal final game ticks and a small circle with a white dot in the middle"):
+// Reticle2004BarLook=3 = a thin ring whose edge touches the inner ends of the ticks at rest (9 px at 800 high, scaled)
+// + a solid white centre dot, drawn under the game's own 4 moving bars, which keep their retail look and alpha.
+// Ring and dot are built from small squares of slaughter_ret's solid centre texel (15..16), so they stay crisp.
+static int g_retRingLog = 0;
+static float g_retRingBright = 1.0f;   // v1.125: [Beta] Reticle2004RingBrightness (1.0 = as strong as the ticks)
+static void RetRingDot(const DWORD* sp)
+{
+    int tex = *(volatile int*)0x66738C; if (tex == -1 || !tex) return;
+    int SH = *(volatile int*)0x913254; if (SH <= 0) return;
+    float k = SH / 800.0f; if (k < 0.6f) k = 0.6f;
+    float r = 9.0f * k * g_retHybridScale;
+    int lw = (int)(1.5f * k + 0.5f); if (lw < 1) lw = 1;
+    int dot = (int)(2.6f * k + 0.5f); if (dot < 2) dot = 2;
+    int bA = *(volatile int*)0x6766D4, bB = *(volatile int*)0x6766D8;
+    typedef void (__cdecl* Pic_t)(int, int, int, int, int, int, int, int, int, int, int, int, int, int);
+    BYTE aOld = *(volatile BYTE*)0x91327F;
+    // v1.122 (user: "the circle and dot need to be a bit brighter"): full alpha (was the bars' alpha x 2) and every
+    // piece drawn twice (the texel itself is not fully opaque)
+    *(volatile BYTE*)0x91327F = 255;
+    // v1.124 (Deck 1.122: ring + dot still faded): drawn with the TICK's own texture (the bar the game is about to
+    // draw, sp[1]), its middle texels - the same solid white the ticks are - instead of slaughter_ret's centre texel
+    int u0 = 15, v0 = 15, u1 = 16, v1 = 16;
+    if (sp) {
+        int bt = (int)sp[1];
+        if (bt > 0 && bt < 0x4000) {
+            int w = 0, h = 0;
+            if (DWORD rec = *(volatile DWORD*)(0x83C3D8 + bt * 0x2C)) { w = *(volatile WORD*)(rec + 4); h = *(volatile WORD*)(rec + 6); }
+            if (w > 0 && h > 0 && w <= 512 && h <= 512) {
+                tex = bt; u0 = w / 2 - (w > 2 ? 1 : 0); u1 = w / 2 + 1; v0 = h / 2 - (h > 2 ? 1 : 0); v1 = h / 2 + 1;
+                if (u1 > w) u1 = w; if (v1 > h) v1 = h;
+            }
+        }
+    }
+    // v1.125 (Deck 1.124: "way too bright and pixelated" - 2 px squares at full alpha, twice): every pixel of the ring
+    // is drawn ONCE, 1 px wide with a smooth edge (alpha = how much of the pixel the 1.2 px line covers), at the
+    // ticks' own strength; the dot is a small smooth disc a little stronger than the ticks
+    (void)lw; (void)dot;
+    float hw = 0.6f * k, rd = 1.3f * k;
+    float ringA = (float)aOld * g_retRingBright, dotA = (float)aOld * 1.5f * g_retRingBright;
+    int R = (int)(r + hw + 2.0f);
+    int x0 = (int)floorf(g_retCx) - R, y0 = (int)floorf(g_retCy) - R;
+    for (int iy = y0; iy <= y0 + 2 * R + 1; ++iy)
+        for (int ix = x0; ix <= x0 + 2 * R + 1; ++ix) {
+            float dx = ix + 0.5f - g_retCx, dy = iy + 0.5f - g_retCy, d = sqrtf(dx * dx + dy * dy);
+            float cr = hw + 0.5f - fabsf(d - r); if (cr < 0) cr = 0; if (cr > 1) cr = 1;
+            float cd = rd + 0.5f - d; if (cd < 0) cd = 0; if (cd > 1) cd = 1;
+            float a = fmaxf(cr * ringA, cd * dotA);
+            if (a < 6.0f) continue;
+            *(volatile BYTE*)0x91327F = (BYTE)(a > 255.0f ? 255 : (int)a);
+            ((Pic_t)0x510C20)(tex, ix, iy, 1, 1, u0, v0, u1, v1, 0, 0, bA, bB, 0);
+        }
+    *(volatile BYTE*)0x91327F = aOld;                                         // the ticks keep the game's own alpha
+    if (g_retRingLog < 3 && sp) {
+        ++g_retRingLog;
+        Log("reticle: ring %.1f px + dot %d at %.0f,%.0f (screen height %d), texture %d texels %d,%d-%d,%d; bar args %d %d %d %d %d",
+            r, dot, g_retCx, g_retCy, SH, tex, u0, v0, u1, v1, (int)sp[1], (int)sp[2], (int)sp[3], (int)sp[4], (int)sp[5]);
+    }
+}
+static void __cdecl RetPicture(const DWORD* sp)
+{
+    if (!g_reticle2004 || g_retCx <= 0) return;
+    if (g_retHybrid == 3) { __try { RetRingDot(sp); } __except (1) {} return; }
+    if (g_retHybrid != 4) return;                 // v1.120: 4 = the v1.111 shotgun picture (was 3)
+    __try {
+        int tex = *(volatile int*)0x66738C; if (tex == -1 || !tex) return;
+        int w = 32, h = 32;
+        if (DWORD rec = *(volatile DWORD*)(0x83C3D8 + tex * 0x2C)) { w = *(volatile WORD*)(rec + 4); h = *(volatile WORD*)(rec + 6); }
+        if (w <= 0 || w > 512) w = 32; if (h <= 0 || h > 512) h = 32;
+        float Dw = w * g_retHybridScale, Dh = h * g_retHybridScale;
+        int bA = *(volatile int*)0x6766D4, bB = *(volatile int*)0x6766D8;
+        // the bar guns' alpha is HALVED by the game (0x4C686E sar), the shotgun picture's is not
+        BYTE aOld = *(volatile BYTE*)0x91327F; *(volatile BYTE*)0x91327F = (BYTE)(aOld * 2 > 255 ? 255 : aOld * 2);
+        typedef void (__cdecl* Pic_t)(int, int, int, int, int, int, int, int, int, int, int, int, int, int);
+        ((Pic_t)0x510C20)(tex, (int)(g_retCx - Dw * 0.5f), (int)(g_retCy - Dh * 0.5f), (int)Dw, (int)Dh, 0, 0, w, h, 0, 0, bA, bB, 0);
+        // v1.112 (2004 footage: IGN Aug 2004 rifle, dev quickKill video pistol - the 4 ticks are BRIGHT white; the PC
+        // game halves their alpha): the alpha stays doubled for the bars drawn right after (the game sets it again
+        // next frame)
+        (void)aOld;
+    } __except (1) {}
+}
+static void __cdecl RetHybrid(int bx, int by, DWORD frame)   // v1.109: frame = the reticle code's stack frame
+{
+    if (!g_reticle2004 || !g_retHybrid) return;
+    __try {
+        int tex = *(volatile int*)0x66738C; if (tex == -1 || !tex) return;
+        int SH = *(volatile int*)0x913254; if (SH <= 0) return;
+        float k = SH / 480.0f; if (k < 1.0f) k = 1.0f;
+        float t = (float)*(volatile int*)0x7D1100, D = 32.0f * k * g_retHybridScale;
+        float cx = bx + t * 0.5f, cy = by - t * 0.5f, x0 = cx - D * 0.5f, y0 = cy - D * 0.5f;
+        static const int piece[7][4] = { { 0, 0, 13, 13 }, { 19, 0, 32, 13 }, { 0, 19, 13, 32 }, { 19, 19, 32, 32 },
+                                         { 13, 8, 19, 24 }, { 8, 13, 13, 19 }, { 19, 13, 24, 19 } };   // texels of 32
+        typedef void (__cdecl* Pic_t)(int, int, int, int, int, int, int, int, int, int, int, int, int, int);
+        int bA = *(volatile int*)0x6766D4, bB = *(volatile int*)0x6766D8;
+        // v1.93 (user, Nov 26, clearest 2004 screen: "the circle with a dot in the middle. Plus the 4 ticks that function
+        // like the final game"): Reticle2004Hybrid=1 = the game's plain circle ret_main.tga (28 px, the shotgun circle;
+        // original handle g_retMain, as Reticle2004 swaps the weapon records) at its natural size like the bars, plus a
+        // small dot = slaughter_ret's centre texels 15..17. 2 = the v1.89 ring (slaughter_ret without its ticks).
+        // v1.108 (user, Nov 26, with a picture of the shotgun's 2004 crosshair: "I like the look of this crosshair but
+        // if the nonshotgun ticks can be placed on it"): Reticle2004Hybrid=3 = that same picture (slaughter_ret) the way
+        // the game draws it for the shotguns (0x4C6B41: ONE draw at the bitmap's own pixel size, record [0x83C3D8 +
+        // h * 0x2C] +4 / +6) - the 1.89 ring (mode 2) was scaled to the screen height and drawn twice - minus its 4
+        // fixed white ticks (texels 13..19 x 0..8 etc.); the moving bars are the ticks.
+        if (g_retHybrid == 3 || g_retHybrid == 4) {   // v1.120: 3 = ring + dot, 4 = the v1.111 shotgun picture
+            // v1.111 (user: "like the shotgun crosshair with the retail non-shotgun crosshair ticks on top of it so they
+            // extend out while in rapid fire and close in when zoomed"): the picture is drawn BEFORE the game's bars
+            // (RetPicture, from the first bar draw) and the bars stay the game's own - this only keeps the centre.
+            g_retCx = cx; g_retCy = cy;
+            if (g_retHybLog++ < 2) Log("reticle: shotgun 2004 picture under the game's own ticks at %.0f,%.0f", cx, cy);
+            return;
+        }
+        if (g_retHybrid == 1) {
+            if (g_retMain < 0) return;
+            float S = 28.0f * g_retHybridScale; int dot = (int)(S / 7.0f + 0.5f); if (dot < 3) dot = 3;
+            ((Pic_t)0x510C20)(g_retMain, (int)(cx - S * 0.5f), (int)(cy - S * 0.5f), (int)S, (int)S, 0, 0, 28, 28, 0, 0, bA, bB, 0);
+            // v1.96 (user: "there is a dot in the center of the circle" - ours hardly showed): the solid centre of
+            // slaughter_ret (texels 15..16), drawn 3 times so it is opaque
+            for (int t = 0; t < 3; ++t)
+                ((Pic_t)0x510C20)(tex, (int)cx - dot / 2, (int)cy - dot / 2, dot, dot, 15, 15, 16, 16, 0, 0, bA, bB, 0);
+            if (g_retHybLog++ < 2) Log("reticle: hybrid circle + dot at %.0f,%.0f size %.0f, dot %d (ret_main %d)", cx, cy, S, dot, g_retMain);
+            return;
+        }
+        for (int i = 0; i < 14; ++i) {                                // drawn twice: the ring is the faint part of slaughter_ret
+            const int* p = piece[i % 7];
+            int px0 = (int)(x0 + D * p[0] / 32.0f), py0 = (int)(y0 + D * p[1] / 32.0f);
+            int px1 = (int)(x0 + D * p[2] / 32.0f), py1 = (int)(y0 + D * p[3] / 32.0f);
+            ((Pic_t)0x510C20)(tex, px0, py0, px1 - px0, py1 - py0, p[0], p[1], p[2], p[3], 0, 0, bA, bB, 0);   // raw: the chained wrapper halved it
+        }
+        if (g_retHybLog++ < 2) Log("reticle: hybrid ring at %.0f,%.0f size %.0f (bars %d,%d, thickness %.0f)", cx, cy, D, bx, by, t);
+    } __except (1) {}
+}
+// v1.109: with Reticle2004BarLook=3 the game's 4 bars are not drawn (the picture's own ticks are) - the caller cleans
+// the arguments, so a skipped call is just a return
+static int g_barHide = 0; static DWORD g_barTgtA = 0x510C80, g_barTgtB = 0x510C20;
+// where the game was about to draw each bar (args 1..4 = x, y, w, h) - the picture's ticks follow them
+static void __cdecl BarRec(DWORD* sp)                    // sp[0] = return address, sp[1..] = the draw's arguments
+{
+    int k = sp[0] == 0x4C69CF ? 0 : sp[0] == 0x4C6A18 ? 1 : sp[0] == 0x4C6A63 ? 2 : -1;
+    if (k < 0) return;
+    for (int i = 0; i < 4; ++i) g_barArg[k][i] = (int)sp[2 + i];
+    g_barSeen |= 1u << k;
+}
+static __declspec(naked) void Stub_BarSkipA()
+{
+    __asm {
+        cmp  g_barHide, 0
+        jne  skip
+        cmp  dword ptr [esp], 0x4C69CF          // v1.111: the first bar of the frame - the picture goes under it
+        jne  go
+        pushad
+        lea  eax, [esp + 32]                    // v1.120: the bar draw's stack (return address, args)
+        push eax
+        call RetPicture
+        add  esp, 4
+        popad
+    go:
+        jmp  dword ptr [g_barTgtA]
+    skip:
+        mov  eax, esp
+        push eax
+        call BarRec
+        add  esp, 4
+        ret
+    }
+}
+static __declspec(naked) void Stub_BarSkipB()
+{
+    __asm {
+        cmp  g_barHide, 0
+        jne  skip
+        jmp  dword ptr [g_barTgtB]
+    skip:
+        mov  eax, esp
+        push eax
+        call BarRec
+        add  esp, 4
+        ret
+    }
+}
+static __declspec(naked) void Stub_BarLast()
+{
+    __asm {
+        pop  eax
+        mov  g_barRet, eax
+        cmp  g_barHide, 0
+        jne  nobar
+        call dword ptr [g_barTarget]
+    nobar:
+        lea  ecx, [esp + 0x4C]                  // v1.109: the caller's frame (it cleans 0x4C after this call)
+        push eax
+        push ecx
+        push ebp
+        push ebx
+        call RetHybrid
+        add  esp, 12
+        pop  eax
+        jmp  dword ptr [g_barRet]
+    }
+}
+static void RetInstallHybrid()
+{
+    static bool done = false; if (done) return; done = true;
+    BYTE* p = (BYTE*)0x4C6AA2;
+    if (p[0] != 0xE8) { Log("reticle: hybrid - bar draw 0x4C6AA2 not as expected"); return; }
+    g_barTarget = 0x4C6AA7 + *(int*)(p + 1);
+    PsCall(0x4C6AA2, (void*)Stub_BarLast);
+    // v1.109: the other 3 bar draws
+    BYTE* a1 = (BYTE*)0x4C69CA; BYTE* a2 = (BYTE*)0x4C6A13; BYTE* a3 = (BYTE*)0x4C6A5E;
+    if (a1[0] == 0xE8 && a2[0] == 0xE8 && a3[0] == 0xE8) {
+        g_barTgtA = 0x4C69CF + *(int*)(a1 + 1); g_barTgtB = 0x4C6A18 + *(int*)(a2 + 1);
+        DWORD t3 = 0x4C6A63 + *(int*)(a3 + 1);
+        if (t3 == g_barTgtA) { PsCall(0x4C69CA, (void*)Stub_BarSkipA); PsCall(0x4C6A13, (void*)Stub_BarSkipB); PsCall(0x4C6A5E, (void*)Stub_BarSkipA);
+                               Log("reticle: bar draws can be hidden (%08X / %08X)", g_barTgtA, g_barTgtB); }
+        else Log("reticle: bar draws differ (%08X / %08X / %08X) - bars stay", g_barTgtA, g_barTgtB, t3);
+    } else Log("reticle: bar draws not as expected - bars stay");
+    Log("reticle: hybrid ring installed (bar draw -> %08X)", g_barTarget);
+}
+// v1.96 (user: the 2004 ticks "are a little longer"): the 4 moving ticks are reticle_hor_bar / reticle_vert_bar
+// ([0x667384] / [0x667388]); their size comes from the bitmap record (0x50BEB0: record = [0x83C3D8 + handle *
+// 0x2C], +4 width, +6 height, words) and the cached [0x7D1104] (length) / [0x7D1100] (thickness) from level start
+// (0x4B931A). While Reticle2004Hybrid=1 is on, the LENGTH (hor bar width, vert bar height, [0x7D1104]) is
+// multiplied by [Beta] Reticle2004TickLength (the picture is stretched, positions follow); restored when off.
+static void RetTickLength(bool on)
+{
+    static int hH = -1, hV = -1; static WORD oW = 0, oH = 0; static int oLen = 0;
+    __try {
+        int ih = *(volatile int*)0x667384, iv = *(volatile int*)0x667388;
+        if (ih < 0 || iv < 0 || ih > 20000 || iv > 20000) return;
+        DWORD rh = *(volatile DWORD*)(0x83C3D8 + ih * 0x2C), rv = *(volatile DWORD*)(0x83C3D8 + iv * 0x2C);
+        if (!rh || !rv) return;
+        if (hH != ih || hV != iv) { hH = ih; hV = iv; oW = *(volatile WORD*)(rh + 4); oH = *(volatile WORD*)(rv + 6); oLen = *(volatile int*)0x7D1104; }
+        WORD wantW = on ? (WORD)(oW * g_retTickLen + 0.5f) : oW, wantH = on ? (WORD)(oH * g_retTickLen + 0.5f) : oH;
+        int wantL = on ? (int)(oLen * g_retTickLen + 0.5f) : oLen;
+        if (*(volatile WORD*)(rh + 4) != wantW || *(volatile WORD*)(rv + 6) != wantH || *(volatile int*)0x7D1104 != wantL) {
+            *(volatile WORD*)(rh + 4) = wantW; *(volatile WORD*)(rv + 6) = wantH; *(volatile int*)0x7D1104 = wantL;
+            Log("reticle: tick length %s (bar %d x %d, vert height %d)", on ? "longer" : "game size", wantW, *(volatile WORD*)(rh + 6), wantH);
+        }
+    } __except (1) {}
+}
+static void Reticle2004Tick()
+{
+    static DWORD last = 0; DWORD now = GetTickCount();
+    if (now - last < 500) return; last = now;
+    if (g_reticle2004 && g_retHybrid) RetInstallHybrid();           // v1.89
+    RetTickLength(g_reticle2004 && g_retHybrid == 1 && g_retTickLen != 1.0f);   // v1.96 (v1.109: not for 3 - its own ticks)
+    g_barHide = 0;                                                   // v1.109 hid the bars in mode 3; v1.111 shows the game's own again
+    __try {
+        int n = *(volatile int*)0x8017B8, sl = *(volatile int*)0x620700;
+        if (n <= 0 || n > 64 || sl < 0) return;
+        if (g_retMain < 0) { g_retMain = RetMode(0x70); g_retSet = RetMode(0x74);
+                             if (g_retMain >= 0) Log("reticle: weapons %d, ret_main %d, ret_set %d, 2004 reticle %d", n, g_retMain, g_retSet, sl); }
+        if (g_retMain < 0 || g_retMain == sl) return;
+        int want = g_reticle2004 ? 1 : 0, changed = 0;
+        for (int i = 0; i < n; ++i) {
+            volatile int* m = (volatile int*)(0x8017C8 + i * 0x1D0 + 0x70); volatile int* s = m + 1;
+            if (want) { if (*m == g_retMain) { *m = sl; ++changed; } if (g_retSet >= 0 && *s == g_retSet) { *s = sl; ++changed; } }
+            else      { if (*m == sl) { *m = g_retMain; ++changed; } if (g_retSet >= 0 && *s == sl) { *s = g_retSet; ++changed; } }
+        }
+        if (changed && want != g_retApplied) Log("reticle: 2004 crosshair %s (%d entries)", want ? "on" : "off", changed);
+        g_retApplied = want;
+    } __except (1) {}
+}
+// ---- v1.78 TEST (user, Nov 25): PISTOL SLAUGHTER "lite" - the cut 2004 dual-pistol Slaughter Mode rebuilt from
+// what is left in pun.exe (notes/RESEARCH_PISTOL_SLAUGHTER_2_2026-11-25.md). [Developer] PistolSlaughterKey toggles:
+// player record ctl = *(0x7CF804): +0x1F3 = slaughter flag (0x501E50 then aims each hand's bullet straight at its
+// slot target, no ammo used), slots right +0x558 / left +0x548 (handles, -1 none) filled by 0x4C6BB0(ctl, hand),
+// cleared by 0x4C5690(ctl, hand); meter +0x168C kept up (the slaughter player update ends the mode below 0.4).
+// Code switched while on: 0x4C2C81 je -> jmp (trigger fires the guns, not the knife controller 0x4BE9D0);
+// 0x4C5C71 jne (HUD skipped in slaughter) -> NOPs, so the dead per-hand reticles (left one red) draw again.
+// B&W byte 0x70E231, time scale 0x6769FC (> 1 = slower).
+static int g_psVk = 0, g_psOn = 0; static float g_psSlow = 1.6f; static DWORD g_psNextPick = 0;
+static DWORD g_psOffT = 0;                                       // v1.95: when the pistol mode last ended
+static int g_psSusp = 0; static DWORD g_psSuspT = 0;             // v1.96: mode paused for a quick kill
+static int g_psBeta = 0, g_psFromButton = 0, g_psNoPick = 0;   // v1.86 dev: [Developer] PistolSlaughterNoPick (idle reticle test)          // v1.82: [Beta] PistolSlaughter2004 / started by the Slaughter button
+static BYTE g_psHudOrig[6];
+static void PsWrite(DWORD at, const void* b, int n)
+{
+    DWORD old; VirtualProtect((void*)at, n, PAGE_EXECUTE_READWRITE, &old);
+    memcpy((void*)at, b, n); VirtualProtect((void*)at, n, old, &old);
+}
+// v1.79: ARMS - 0x4B8720 (its only caller 0x4BB96F is skipped in slaughter): AL = right-arm on, ECX = right-arm
+// direction, stack (ctl, left-arm direction, left-arm on). Directions are in Frank's LOCAL space: world direction
+// turned by the character matrix ch+0x28 (rows, 0x5239B0 = the same transform the game uses). Writes back clamped
+// directions. Character ch = 0x4167C0(ctl+0x2C); target object = 0x4A8D20(slot handle), position +0x1C.
+static void PsArmCall(DWORD ctl, float* r, float* l, int rOn, int lOn)
+{
+    __asm {
+        push lOn
+        push l
+        push ctl
+        mov  ecx, r
+        mov  eax, rOn
+        mov  edx, 0x4B8720
+        call edx
+        add  esp, 12
+    }
+}
+static bool PsTargetDir(DWORD ch, int handle, float* out)
+{
+    if (handle == -1) return false;
+    DWORD o = ((DWORD (__cdecl*)(int))0x4A8D20)(handle); if (!o) return false;
+    float w[3] = { *(volatile float*)(o + 0x1C) - *(volatile float*)(ch + 0x1C),
+                   *(volatile float*)(o + 0x20) + 1.2f - (*(volatile float*)(ch + 0x20) + 1.4f),
+                   *(volatile float*)(o + 0x24) - *(volatile float*)(ch + 0x24) };
+    float len = sqrtf(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]); if (len < 0.01f) return false;
+    for (int k = 0; k < 3; ++k) w[k] /= len;
+    const volatile float* m = (const volatile float*)(ch + 0x28);
+    for (int r = 0; r < 3; ++r) out[r] = w[0] * m[r * 3] + w[1] * m[r * 3 + 1] + w[2] * m[r * 3 + 2];
+    // v1.87 (Deck: "if Punisher is turned towards the camera his arms bend backwards"): no arm aim at a man behind
+    // Frank (more than ~95 degrees off his front) - that arm stays in the game's pose until the body has turned.
+    if (out[2] < -0.08f) return false;
+    return true;
+}
+static int g_psArmLogs = 0, g_psArmTestR = 999, g_psArmTestL = 999;
+static void PsArms(DWORD ctl)
+{
+    DWORD ch = ((DWORD (__cdecl*)(DWORD))0x4167C0)(*(volatile DWORD*)(ctl + 0x2C)); if (!ch) return;
+    float r[3] = { 0, 0, 1 }, l[3] = { 0, 0, 1 };
+    int rOn = PsTargetDir(ch, *(volatile int*)(ctl + 0x558), r) ? 1 : 0;
+    int lOn = PsTargetDir(ch, *(volatile int*)(ctl + 0x548), l) ? 1 : 0;
+    // v1.90 dev (aim pose mock-up): [Developer] PistolSlaughterArmTest = right-arm yaw in degrees (- = to Frank's
+    // left, i.e. across the body; 999 = off), PistolSlaughterArmTestL = same for the left arm. Re-read every 0.5 s.
+    {
+        static DWORD t = 0; static int a = 999, b = 999; DWORD now = GetTickCount();
+        if (now - t > 500) { t = now; char di[MAX_PATH]; snprintf(di, MAX_PATH, "%s\\ExtendedCut.ini", g_dir);
+                             a =GetPrivateProfileIntA("Developer", "PistolSlaughterArmTest", 999, di);
+                             b = GetPrivateProfileIntA("Developer", "PistolSlaughterArmTestL", 999, di); }
+        g_psArmTestR = a; g_psArmTestL = b;
+        if (a != 999) { float q = a * 0.0174533f; r[0] = sinf(q); r[1] = 0; r[2] = cosf(q); rOn = 1; }
+        if (b != 999) { float q = b * 0.0174533f; l[0] = sinf(q); l[1] = 0; l[2] = cosf(q); lOn = 1; }
+        static int la = 1000; if ((a != 999 || b != 999) && a != la) { la = a; Log("pistol slaughter: ARM TEST right %d left %d deg", a, b); }
+    }
+    if (!rOn && !lOn) return;
+    if (g_psArmLogs < 6) { ++g_psArmLogs; Log("pistol slaughter: arms right %d (%.2f %.2f %.2f) left %d (%.2f %.2f %.2f)", rOn, r[0], r[1], r[2], lOn, l[0], l[1], l[2]); }
+    // the arm-aim blend weights (ch+0x57C right / +0x580 left) are only 1.0 for 2.5 s after a shot (0x4FEA54 /
+    // 0x4FEA80) and ramp down inside 0x4B8720 - held at 1.0 while a hand has a target, so the arms stay on it
+    if (rOn) *(volatile float*)(ch + 0x57C) = 1.0f;
+    if (lOn) *(volatile float*)(ch + 0x580) = 1.0f;
+    PsArmCall(ctl, r, l, rOn, lOn);
+}
+// v1.82: BODY - Frank turns toward his targets (the reel: he squares up between the two). The slaughter player update
+// (0x4BB4B5..0x4BB5C9) faces the run direction while moving and otherwise KEEPS the character matrix ch+0x28 as it is
+// (copied to 0x7D1068), so while standing we turn the matrix rows about the world up axis toward the middle of the
+// two target directions, at most g_psTurn rad/s. Rows = local axes in world space (row 2 = forward, PsTargetDir).
+// ch+0x29C..+0x2A4 = velocity.
+static float g_psTurn = 6.0f;
+static DWORD g_psBodyT = 0;
+static bool PsWorldDir(DWORD ch, int handle, float* w)
+{
+    if (handle == -1) return false;
+    DWORD o = ((DWORD (__cdecl*)(int))0x4A8D20)(handle); if (!o) return false;
+    w[0] = *(volatile float*)(o + 0x1C) - *(volatile float*)(ch + 0x1C);
+    w[1] = *(volatile float*)(o + 0x24) - *(volatile float*)(ch + 0x24);
+    float len = sqrtf(w[0] * w[0] + w[1] * w[1]); if (len < 0.05f) return false;
+    w[0] /= len; w[1] /= len; return true;
+}
+static void PsBody(DWORD ctl)
+{
+    DWORD now = GetTickCount(); float dt = g_psBodyT ? (now - g_psBodyT) / 1000.0f : 0.0f; g_psBodyT = now;
+    if (dt > 0.1f) dt = 0.1f;
+    DWORD ch = ((DWORD (__cdecl*)(DWORD))0x4167C0)(*(volatile DWORD*)(ctl + 0x2C)); if (!ch) return;
+    float vx = *(volatile float*)(ch + 0x29C), vy = *(volatile float*)(ch + 0x2A0), vz = *(volatile float*)(ch + 0x2A4);
+    if (vx * vx + vy * vy + vz * vz > 0.04f) return;                // running: the game faces the run direction
+    float a[2], b[2]; bool ra = PsWorldDir(ch, *(volatile int*)(ctl + 0x558), a), lb = PsWorldDir(ch, *(volatile int*)(ctl + 0x548), b);
+    if (!ra && !lb) return;
+    float t[2] = { (ra ? a[0] : 0) + (lb ? b[0] : 0), (ra ? a[1] : 0) + (lb ? b[1] : 0) };
+    if (t[0] * t[0] + t[1] * t[1] < 0.0001f) return;
+    volatile float* m = (volatile float*)(ch + 0x28);
+    float want = atan2f(t[0], t[1]), have = atan2f(m[6], m[8]);
+    float d = want - have; while (d > 3.14159265f) d -= 6.2831853f; while (d < -3.14159265f) d += 6.2831853f;
+    float step = g_psTurn * dt; if (d > step) d = step; if (d < -step) d = -step;
+    if (fabsf(d) < 0.001f) return;
+    float c = cosf(d), s = sinf(d);
+    for (int r = 0; r < 3; ++r) {
+        float x = m[r * 3], z = m[r * 3 + 2];
+        m[r * 3] = x * c + z * s; m[r * 3 + 2] = -x * s + z * c;
+    }
+}
+// v1.83: HEAD LOOK (the reel: Frank's head turns to the FARTHER of his two targets - user, Nov 25). Nothing in the
+// game turns a head, so we wrap the pose builder 0x52CB20 (thiscall ECX = mesh, every build goes through its entry;
+// 7 bytes push -1 / push 0x5EB2AE). After the game builds Frank's pose (mesh = ch+0x94), the "male-head" bone matrix
+// (mesh+8, 0x30 per bone: 3 rows + position, model space; the face points along the bone's -row 2) is turned about
+// the model up axis toward the target, at most +-70 degrees, smoothed (g_psHeadOff follows the wanted angle).
+// Model -> world = rows of ch+0x28 (as HookBone).
+static float g_psHeadOff = 0.0f; static DWORD g_psHeadT = 0; static int g_psHeadBone = -2; static DWORD g_psHeadSkel = 0;
+static int g_psLook = -1;                                   // handle Frank looks at (set by PsPick)
+static int g_psLookMode = 0;                                // v1.84: [Beta] PistolSlaughterLook 0 = chain, 1 = farther
+// v1.90 (user, Nov 25: the cut skeleton.tbx state slaughter_aim_left = pnsh_sm_rarm_poseL.rfa, "kinda like this pose
+// from the first teaser trailer" - right arm across the chest firing to Frank's left): CROSS-BODY AIM. Rig test
+// (dev PistolSlaughterArmTest): the game's arm aim 0x4B8720 reaches out to each arm's own side but stops near
+// straight ahead when the target is across the body. So after the pose is built (same hook as the head look) each
+// arm that has a target is turned as ONE piece about its shoulder (the upperarm bone's position) so the line
+// shoulder -> hand points at the man's chest: upperarm, foretwist, foretwist1, hand, fingers, thumb and the
+// pistol / knife props of that side (model-space matrices mesh+8, 0x30 each: 3 rows + position; rows turned,
+// positions turned about the shoulder; the SKIN array mesh+4 - same rows, position = model position minus the bind
+// offset - gets the same turn, or only the guns move). At most g_psCrossMax rad, smoothed. [Beta] PistolSlaughterCrossAim=1.
+static int g_psCross = 1; static float g_psCrossMax = 2.0f;
+static DWORD g_psArmSkel = 0; static int g_psArmBones[2][12], g_psArmN[2];
+static int g_psStraight = 1;                                      // v1.88 [Beta] PistolSlaughterStraightArms
+// v1.91 (Deck: "at some points punishers arm goes through his body"): the wanted direction is limited in Frank's
+// space - an arm may cross his front by at most g_psCrossLim degrees (right arm no further left than -65, left arm
+// no further right than +65), and never point further back than 110 degrees to its own side.
+// v1.91 (Deck: "in the reel ... his arms straight when he is targeting enemies even if he's walking unless he's
+// slightly turned then he kinda bends his elbow"): STRAIGHT ELBOW - before the shoulder turn, the forearm chain
+// (foretwist..props) is turned about the elbow (foretwist position) toward the upper arm's line: fully when the man
+// is within 30 degrees of Frank's front, easing to half at 90 degrees (the reel's slight bend). Weight ramps in /
+// out over 0.2 s. Part of [Beta] PistolSlaughterStraightArms.
+static float g_psCrossLim = 10.0f, g_psSideLim = 120.0f, g_psElbowW[2] = { 0, 0 };   // v1.97: reach 95 -> 120 ([Beta] PistolSlaughterArmReach; the reel's late-game arms spread almost 180 apart)
+//   // v1.94: no crossing (was 65), own side to 95 (the cut 45 / 90 arc poses)
+static void QRot(const float* q, const float* v, float* o);
+static void PsTurnChain(DWORD mats, DWORD skin, int side, int from, const float* Q, const float* J)
+{
+    for (int b = from; b < g_psArmN[side] * 2; ++b) {
+        if (b >= g_psArmN[side] && b - g_psArmN[side] < from) continue;
+        DWORD arr = b < g_psArmN[side] ? mats : skin; if (!arr) break;
+        volatile float* m = (volatile float*)(arr + 0x30 * g_psArmBones[side][b % g_psArmN[side]]);
+        for (int r = 0; r < 3; ++r) {
+            float v[3] = { m[r * 3], m[r * 3 + 1], m[r * 3 + 2] }, o[3]; QRot(Q, v, o);
+            m[r * 3] = o[0]; m[r * 3 + 1] = o[1]; m[r * 3 + 2] = o[2];
+        }
+        float pp[3] = { m[9] - J[0], m[10] - J[1], m[11] - J[2] }, o[3]; QRot(Q, pp, o);
+        m[9] = J[0] + o[0]; m[10] = J[1] + o[1]; m[11] = J[2] + o[2];
+    }
+}
+static bool QFromTo(const float* a, const float* b, float frac, float* q)   // unit a -> unit b, frac of the angle
+{
+    float ax[3] = { a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
+    float sn = sqrtf(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]), cs = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    if (sn < 1e-4f) return false;
+    float h = atan2f(sn, cs) * frac * 0.5f, sh = sinf(h) / sn;
+    q[0] = ax[0] * sh; q[1] = ax[1] * sh; q[2] = ax[2] * sh; q[3] = cosf(h); return true;
+}
+static float g_psArmQ[2][4] = { { 0, 0, 0, 1 }, { 0, 0, 0, 1 } };   // applied rotation (x y z w) per arm, smoothed
+static void PsArmFind(DWORD skel)
+{
+    g_psArmSkel = skel; g_psArmN[0] = g_psArmN[1] = 0;
+    int n = *(volatile int*)(skel + 0x48) + *(volatile int*)(skel + 0x4C); DWORD recs = *(volatile DWORD*)(skel + 0x50);
+    if (!recs || n <= 0 || n > 200) return;
+    static const char* parts[2][9] = {
+        { "pnsh-r-upperarm", "pnsh-r-foretwist", "pnsh-r-foretwist1", "pnsh-r-hand", "pnsh-r-finger1", "pnsh-r-finger2",
+          "pnsh-r-thumb1", "prop-pistol-righthand", "prop-knife-righthand" },
+        { "pnsh-l-upperarm", "pnsh-l-foretwist", "pnsh-l-foretwist1", "pnsh-l-hand", "pnsh-l-finger1", "pnsh-l-finger2",
+          "pnsh-l-thumb1", "prop-pistol-lefthand", "prop-knife-lefthand" } };
+    for (int side = 0; side < 2; ++side)
+        for (int k = 0; k < 9; ++k)
+            for (int i = 0; i < n; ++i)
+                if (!strcmp((const char*)(recs + 0x88 * i + 0x6C), parts[side][k])) {
+                    if (k < 4 && g_psArmN[side] != k) break;         // the first 4 must all exist, in order
+                    g_psArmBones[side][g_psArmN[side]++] = i; break;
+                }
+    Log("pistol slaughter: cross aim bones - right %d, left %d (skel %08X)", g_psArmN[0], g_psArmN[1], skel);
+}
+static void QRot(const float* q, const float* v, float* o)           // rotate v by unit quaternion q (x y z w)
+{
+    float tx = 2 * (q[1] * v[2] - q[2] * v[1]), ty = 2 * (q[2] * v[0] - q[0] * v[2]), tz = 2 * (q[0] * v[1] - q[1] * v[0]);
+    o[0] = v[0] + q[3] * tx + (q[1] * tz - q[2] * ty);
+    o[1] = v[1] + q[3] * ty + (q[2] * tx - q[0] * tz);
+    o[2] = v[2] + q[3] * tz + (q[0] * ty - q[1] * tx);
+}
+// v1.95 (Deck: a quick kill in the mode is "really glitchy"): our arm / elbow / body / head steering kept running
+// during the kill animation. ch+0x860 = Frank's current kill / action (-1 = none; the slaughter update 0x4BB3CF and
+// the after-kill step 0x4E4F42 test it) - while it is set, all of it pauses (arms and head ease back).
+static bool PsBusy(DWORD ch) { return g_psSusp || (ch && *(volatile int*)(ch + 0x860) != -1); }
+static void PsArmPose(DWORD mesh, DWORD ch, DWORD ctl, float dt)
+{
+    DWORD skel = *(volatile DWORD*)(mesh + 0x474), mats = *(volatile DWORD*)(mesh + 8);
+    if (!skel || !mats) return;
+    if (skel != g_psArmSkel) { PsArmFind(skel); Log("pistol slaughter: cross aim - ch %08X mesh %08X", ch, mesh); }
+    volatile float* R = (volatile float*)(ch + 0x28);
+    static int nlog = 0;
+    for (int side = 0; side < 2; ++side) {
+        float* Q = g_psArmQ[side];
+        if (g_psArmN[side] < 4) continue;
+        volatile float* up = (volatile float*)(mats + 0x30 * g_psArmBones[side][0]);
+        volatile float* hd = (volatile float*)(mats + 0x30 * g_psArmBones[side][3]);
+        float J[3] = { up[9], up[10], up[11] };
+        float want[4] = { 0, 0, 0, 1 };
+        int hnd = *(volatile int*)(ctl + (side ? 0x548 : 0x558)), test = side ? g_psArmTestL : g_psArmTestR;
+        float dir[3]; bool have = false;
+        if (g_psOn && g_psCross && !PsBusy(ch)) {
+            if (test != 999) {                                       // dev: fixed yaw in Frank's space
+                float q = test * 0.0174533f;
+                dir[0] = sinf(q); dir[1] = 0; dir[2] = cosf(q); have = true;
+            } else if (hnd != -1 && PsTargetDir(ch, hnd, dir)) {
+                DWORD o = ((DWORD (__cdecl*)(int))0x4A8D20)(hnd);
+                if (o) {
+                    float jw[3];
+                    for (int k = 0; k < 3; ++k) jw[k] = J[0] * R[k] + J[1] * R[3 + k] + J[2] * R[6 + k] + *(volatile float*)(ch + 0x1C + 4 * k);
+                    float w[3] = { *(volatile float*)(o + 0x1C) - jw[0], *(volatile float*)(o + 0x20) + 1.2f - jw[1], *(volatile float*)(o + 0x24) - jw[2] };
+                    for (int r = 0; r < 3; ++r) dir[r] = w[0] * R[r * 3] + w[1] * R[r * 3 + 1] + w[2] * R[r * 3 + 2];
+                    have = true;
+                }
+            }
+        }
+        // v1.100 (Deck 1.99 video: arms "a little out of control", both flew up over the head at 13.5 / 16 s when
+        // a target dropped for a moment): with the mode on, a lost target keeps the last aim for 0.8 s
+        static float lastDir[2][3]; static DWORD lastT[2] = { 0, 0 };
+        if (have) { for (int k = 0; k < 3; ++k) lastDir[side][k] = dir[k]; lastT[side] = GetTickCount(); }
+        else if (g_psOn && g_psCross && !PsBusy(ch) && lastT[side] && GetTickCount() - lastT[side] < 800) {
+            for (int k = 0; k < 3; ++k) dir[k] = lastDir[side][k]; have = true;
+        }
+        if (have) {                                                  // v1.100: no more than 35 deg up / down
+            float hl = sqrtf(dir[0] * dir[0] + dir[2] * dir[2]), lim = tanf(35.0f * 0.0174533f) * hl;
+            if (hl > 0.01f) { if (dir[1] > lim) dir[1] = lim; if (dir[1] < -lim) dir[1] = -lim; }
+        }
+        DWORD skin = *(volatile DWORD*)(mesh + 4);
+        if (have) {                                                  // v1.91: limit across-the-body / backwards
+            float hl = sqrtf(dir[0] * dir[0] + dir[2] * dir[2]);
+            if (hl > 0.01f) {
+                float yaw = atan2f(dir[0], dir[2]) * 57.2958f, y0 = yaw;
+                if (side == 0) { if (yaw < -g_psCrossLim) yaw = -g_psCrossLim; if (yaw > g_psSideLim) yaw = g_psSideLim; }
+                else           { if (yaw > g_psCrossLim) yaw = g_psCrossLim; if (yaw < -g_psSideLim) yaw = -g_psSideLim; }
+                if (yaw != y0) { dir[0] = sinf(yaw / 57.2958f) * hl; dir[2] = cosf(yaw / 57.2958f) * hl; }
+            }
+        }
+        {                                                            // v1.91: straight elbow
+            float target = 0.0f;
+            if (have && g_psStraight) {
+                float hl = sqrtf(dir[0] * dir[0] + dir[2] * dir[2]);
+                float yaw = hl > 0.01f ? fabsf(atan2f(dir[0], dir[2])) * 57.2958f : 0.0f;
+                target = yaw <= 30.0f ? 1.0f : yaw >= 90.0f ? 0.5f : 1.0f - 0.5f * (yaw - 30.0f) / 60.0f;
+                // v1.97 (user: in the reel the elbow bends while he moves; "there wasn't much of an elbow bend when
+                // moving"): walking / running keeps more of the walk anim's bend.
+                float vx = *(volatile float*)(ch + 0x29C), vz = *(volatile float*)(ch + 0x2A4);
+                // v1.100 (Deck 1.99: still "no elbow bend when moving and targeting"): moving = the walk / run anim's
+                // own bend (no straightening at all); standing = straight as before
+                if (vx * vx + vz * vz > 0.04f) target = 0.0f;
+            }
+            float& w = g_psElbowW[side]; float st = dt * 5.0f;
+            w += (target - w) > st ? st : (target - w) < -st ? -st : (target - w);
+            volatile float* el = (volatile float*)(mats + 0x30 * g_psArmBones[side][1]);
+            if (w > 0.01f) {
+                float E[3] = { el[9], el[10], el[11] };
+                float a[3] = { hd[9] - E[0], hd[10] - E[1], hd[11] - E[2] }, b[3] = { E[0] - J[0], E[1] - J[1], E[2] - J[2] };
+                float la = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]), lb = sqrtf(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+                float q[4];
+                if (la > 0.01f && lb > 0.01f) {
+                    for (int k = 0; k < 3; ++k) { a[k] /= la; b[k] /= lb; }
+                    if (QFromTo(a, b, w * 0.97f, q)) PsTurnChain(mats, skin, side, 1, q, E);
+                }
+            }
+        }
+        if (have) {
+            float u[3] = { hd[9] - J[0], hd[10] - J[1], hd[11] - J[2] };
+            float lu = sqrtf(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]), lv = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+            if (lu > 0.01f && lv > 0.01f) {
+                for (int k = 0; k < 3; ++k) { u[k] /= lu; dir[k] /= lv; }
+                float ax[3] = { u[1] * dir[2] - u[2] * dir[1], u[2] * dir[0] - u[0] * dir[2], u[0] * dir[1] - u[1] * dir[0] };
+                float sn = sqrtf(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]), cs = u[0] * dir[0] + u[1] * dir[1] + u[2] * dir[2];
+                float ang = atan2f(sn, cs);
+                if (sn > 1e-4f) {
+                    if (ang > g_psCrossMax) ang = g_psCrossMax;
+                    float h = ang * 0.5f, sh = sinf(h) / sn;
+                    want[0] = ax[0] * sh; want[1] = ax[1] * sh; want[2] = ax[2] * sh; want[3] = cosf(h);
+                }
+                { static DWORD tl = 0; DWORD nw = GetTickCount(); if (test != 999 && nw - tl > 1500) { tl = nw;
+                    Log("pistol slaughter: cross dbg %s test %d: arm (%.2f %.2f %.2f) want (%.2f %.2f %.2f) ang %.0f, Q (%.2f %.2f %.2f %.2f)",
+                        side ? "L" : "R", test, u[0], u[1], u[2], dir[0], dir[1], dir[2], ang * 57.3f, Q[0], Q[1], Q[2], Q[3]); } }
+                if (nlog < 10 && (nlog < 2 || ang > 0.5f)) { ++nlog; Log("pistol slaughter: cross aim %s arm %.0f deg off its target -> turned", side ? "left" : "right", ang * 57.3f); }
+            }
+        }
+        // smooth: blend the applied rotation toward the wanted one (about 8 per second), then normalise
+        float t = dt * 5.0f; if (t > 1.0f) t = 1.0f;                  // v1.97: 8 -> 5 per second (swings eased)
+        float dot = Q[0] * want[0] + Q[1] * want[1] + Q[2] * want[2] + Q[3] * want[3]; float sg = dot < 0 ? -1.0f : 1.0f;
+        {   // v1.100: at most 200 degrees per second (big target switches swung the arm too fast)
+            float gap = 2.0f * acosf(fminf(1.0f, fabsf(dot)));              // angle between applied and wanted
+            float maxStep = 200.0f * 0.0174533f * dt;
+            if (gap > 1e-4f && gap * t > maxStep) t = maxStep / gap;
+        }
+        float len = 0; for (int k = 0; k < 4; ++k) { Q[k] += (want[k] * sg - Q[k]) * t; len += Q[k] * Q[k]; }
+        len = sqrtf(len); if (len < 1e-6f) { Q[0] = Q[1] = Q[2] = 0; Q[3] = 1; continue; }
+        for (int k = 0; k < 4; ++k) Q[k] /= len;
+        if (Q[3] > 0.99999f || Q[3] < -0.99999f) continue;           // nothing to turn
+        PsTurnChain(mats, skin, side, 0, Q, J);                      // whole arm about the shoulder (model + SKIN arrays)
+    }
+}
+static void __cdecl PsPostPose(DWORD mesh)
+{
+    __try {
+        DWORD ctl = *(volatile DWORD*)0x7CF804; if (!ctl) return;
+        DWORD ch = ((DWORD (__cdecl*)(DWORD))0x4167C0)(*(volatile DWORD*)(ctl + 0x2C));
+        if (!ch || *(volatile DWORD*)(ch + 0x94) != mesh) return;
+        DWORD now = GetTickCount(); float dt = g_psHeadT ? (now - g_psHeadT) / 1000.0f : 0.0f; g_psHeadT = now;
+        if (dt > 0.1f) dt = 0.1f;
+        PsArmPose(mesh, ch, ctl, dt);                                // v1.90
+        bool active = g_psOn && g_psLook != -1 && !PsBusy(ch);        // v1.95: not during a kill
+        if (!active && fabsf(g_psHeadOff) < 0.001f) { g_psHeadOff = 0; return; }
+        DWORD skel = *(volatile DWORD*)(mesh + 0x474), mats = *(volatile DWORD*)(mesh + 8);
+        if (!skel || !mats) return;
+        if (skel != g_psHeadSkel) {
+            g_psHeadSkel = skel; g_psHeadBone = -1;
+            int n = *(volatile int*)(skel + 0x48) + *(volatile int*)(skel + 0x4C); DWORD recs = *(volatile DWORD*)(skel + 0x50);
+            char names[600] = ""; size_t nl = 0;
+            for (int i = 0; i < n && i < 80 && recs; ++i) {
+                const char* nm = (const char*)(recs + 0x88 * i + 0x6C);
+                if (g_psHeadBone < 0) { const char* h = strstr(nm, "-head"); if (h && !h[5]) g_psHeadBone = i; }
+                if (nl < sizeof(names) - 40) nl += snprintf(names + nl, sizeof(names) - nl, "%s ", nm);
+            }
+            Log("pistol slaughter: head bone %d (bones: %s)", g_psHeadBone, names);
+        }
+        if (g_psHeadBone < 0) return;
+        volatile float* m = (volatile float*)(mats + 0x30 * g_psHeadBone);
+        float want = 0;
+        if (active) {
+            DWORD o = ((DWORD (__cdecl*)(int))0x4A8D20)(g_psLook);
+            if (o) {
+                volatile float* R = (volatile float*)(ch + 0x28);
+                float hp[3];                                         // head in world
+                for (int k = 0; k < 3; ++k) hp[k] = m[9] * R[k] + m[10] * R[3 + k] + m[11] * R[6 + k] + *(volatile float*)(ch + 0x1C + 4 * k);
+                float w[3] = { *(volatile float*)(o + 0x1C) - hp[0], *(volatile float*)(o + 0x20) + 1.6f - hp[1], *(volatile float*)(o + 0x24) - hp[2] };
+                float d[3]; for (int r = 0; r < 3; ++r) d[r] = w[0] * R[r * 3] + w[1] * R[r * 3 + 1] + w[2] * R[r * 3 + 2];   // model space
+                // v1.96 (Deck: "head turns to no one"): the face points along +row 2 (rig, standing: head row 2 =
+                // 0.01 0.29 0.96, Frank's front = model +z). -row 2 was 180 off, so the turn always hit its limit.
+                float fx = m[6], fz = m[8];                           // face direction now (model space)
+                float a = atan2f(d[0], d[2]) - atan2f(fx, fz);
+                while (a > 3.14159265f) a -= 6.2831853f; while (a < -3.14159265f) a += 6.2831853f;
+                const float lim = 1.22f; want = a > lim ? lim : a < -lim ? -lim : a;
+            }
+        }
+        float step = 5.0f * dt, diff = want - g_psHeadOff;
+        g_psHeadOff += diff > step ? step : diff < -step ? -step : diff;
+        float c = cosf(g_psHeadOff), s = sinf(g_psHeadOff);
+        for (int r = 0; r < 3; ++r) {
+            float x = m[r * 3], z = m[r * 3 + 2];
+            m[r * 3] = x * c + z * s; m[r * 3 + 2] = -x * s + z * c;
+        }
+        // v1.95 (Deck: "franks head doesn't turn"): the face is drawn from the SKIN matrices (mesh+4, same rows,
+        // position = bone minus bind offset - found with the v1.90 arms); only mesh+8 was turned, so nothing showed.
+        // Same turn there, about the head bone's position.
+        DWORD skin = *(volatile DWORD*)(mesh + 4);
+        if (skin) {
+            volatile float* k = (volatile float*)(skin + 0x30 * g_psHeadBone);
+            for (int r = 0; r < 3; ++r) {
+                float x = k[r * 3], z = k[r * 3 + 2];
+                k[r * 3] = x * c + z * s; k[r * 3 + 2] = -x * s + z * c;
+            }
+            float px = k[9] - m[9], pz = k[11] - m[11];
+            k[9] = m[9] + px * c + pz * s; k[11] = m[11] - px * s + pz * c;
+        }
+    } __except (1) {}
+}
+static __declspec(naked) void Stub_PoseTramp()
+{
+    __asm {
+        push -1
+        push 0x5EB2AE
+        push 0x52CB27
+        ret
+    }
+}
+static __declspec(naked) void Stub_Pose()
+{
+    __asm {
+        push ecx
+        call Stub_PoseTramp                 // ECX still = mesh
+        pop  ecx
+        push eax
+        push ecx
+        call PsPostPose
+        add  esp, 4
+        pop  eax
+        ret
+    }
+}
+static void PsInstallHead()
+{
+    static const BYTE want[7] = { 0x6A, 0xFF, 0x68, 0xAE, 0xB2, 0x5E, 0x00 };
+    if (memcmp((void*)0x52CB20, want, 7)) { Log("pistol slaughter: head look hook - code not as expected"); return; }
+    BYTE b[7] = { 0xE9, 0, 0, 0, 0, 0x90, 0x90 }; *(DWORD*)(b + 1) = (DWORD)Stub_Pose - (0x52CB20 + 5);
+    PsWrite(0x52CB20, b, 7);
+    Log("pistol slaughter: head look installed (pose builder 0x52CB20)");
+}
+// v1.85 (user, Nov 25: the reel's target marks look like "4 red triangles"): the author's capture of the reel shows two
+// diamonds of 4 red marks = the 4 solid ticks of slaughter_ret (alpha 255) WITHOUT its faint ring (alpha ~0.3-0.5).
+// [Beta] PistolSlaughterReticle 0 = ticks only (reel look, default) / 1 = full ring. Done at draw time: the two
+// slaughter reticle draws (0x4C6114 right, 0x4C66A6 left: call 0x510C20) go through Stub_RetDraw, which turns on the
+// pieces below.
+static void PsCall(DWORD at, void* fn);
+static int g_psRetMode = 0; static DWORD g_psRetTarget = 0x510C20;   // target = what the call pointed at (the HUD-size hook)
+// First try (alpha test at draw time) did nothing: the game queues its sprites and draws them later. So the stub
+// draws the texture in PIECES instead: the 4 tick regions only (texels 13..19 across, 0..8 deep, of 32), and at
+// the console size - the HUD code sizes the reticle in pixels of a 480-line screen (32 px x scale 1..2), so on
+// 1440 lines it was 3x too small; k = screen height / 480 ([0x913254]). Args (cdecl): tex, x, y (top left), w, h,
+// u0, v0, u1, v1 (texels), then 5 more passed through.
+static int g_psRetPieces = 0;
+// v1.89 (user, Nov 25: misc_arrow.tga "could be repurposed into the 4 ticks that target the enemies"): [Beta]
+// PistolSlaughterArrows=1 - a LOCKED target gets 4 red TRIANGLES pointing in at him (the reel's marks) made from the
+// menu arrow misc_arrow.tga (50x50 white triangle, black edge, points right; mini.vpp always_loaded, so it is in
+// memory in every level; handle by name 0x50C750). The game's sprite calls can only flip, not turn, so the marks go
+// through its free-quad call 0x510BE0(tex, float x[4], float y[4], float u[4], float v[4], blend a, blend b) ->
+// 0x519F70 (4 corner points in screen pixels, u / v 0..[0x913B2C] / [0x913B3C]); colour = 0x510B60 as usual.
+static int g_psArrows = 1, g_psArrowTex = -2, g_psArrowLog = 0;
+static bool PsArrowMarks(float cx, float cy, float W, int blendA, int blendB)
+{
+    if (g_psArrowTex == -2) {
+        g_psArrowTex = ((int (__cdecl*)(const char*, int))0x50C750)("misc_arrow.tga", -1);
+        Log("pistol slaughter: arrow marks - misc_arrow.tga handle %d", g_psArrowTex);
+    }
+    if (g_psArrowTex < 0) return false;
+    // u / v scale = the bound texture's (50 px picture in a 64 px texture = 0.78); the game sets [0x913B2C] /
+    // [0x913B3C] when it binds a texture (0x5183B0), so it is read back after our own first draw and kept.
+    static float sU = -1.0f, sV = -1.0f;
+    float U = sU > 0 ? sU : 0.78125f, V = sV > 0 ? sV : 0.78125f;
+    float S = W * 0.30f, R = W * 0.5f - S * 0.5f;
+    float ox = (float)*(volatile int*)0x91325C - 0.5f, oy = (float)*(volatile int*)0x913260 - 0.5f;
+    static const float dir[4][2] = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } };   // the way each mark points
+    for (int i = 0; i < 4; ++i) {
+        float dx = dir[i][0], dy = dir[i][1], px = -dy, py = dx;                    // texture u -> dir, v -> perp
+        float mx = cx - dx * R + ox, my = cy - dy * R + oy;
+        // v1.97 (user: "the inner points look chipped" - keep the black outline): misc_arrow's LOWER edge has a dark
+        // nick by the tip (rows 26-27, x 32-35 of the 50 px picture). Each mark is now two half quads that both use
+        // the clean UPPER half (v 0 .. 0.5), the second one mirrored - same outline and grain, no nick.
+        for (int half = 0; half < 2; ++half) {
+            float xs[4], ys[4], us[4], vs[4];
+            static const float cu[4] = { 0, 1, 0, 1 }, cv[4] = { 0, 0, 1, 1 };     // strip order TL TR BL BR
+            for (int k = 0; k < 4; ++k) {
+                float qv = half ? 0.5f + cv[k] * 0.5f : cv[k] * 0.5f;            // quad position 0..1 across
+                float tv = half ? (1.0f - cv[k]) * 0.5f : cv[k] * 0.5f;          // texture: upper half, mirrored
+                xs[k] = mx + (cu[k] - 0.5f) * S * dx + (qv - 0.5f) * S * px;
+                ys[k] = my + (cu[k] - 0.5f) * S * dy + (qv - 0.5f) * S * py;
+                us[k] = cu[k] * U; vs[k] = tv * V;
+            }
+            ((void (__cdecl*)(int, float*, float*, float*, float*, int, int))0x510BE0)(g_psArrowTex, xs, ys, us, vs, blendA, blendB);
+        }
+    }
+    if (sU < 0) { float u = *(volatile float*)0x913B2C, v = *(volatile float*)0x913B3C;
+                  if (u > 0.0f && u <= 1.0f && v > 0.0f && v <= 1.0f) { sU = u; sV = v; Log("pistol slaughter: arrow texture uv scale %.4f %.4f", u, v); } }
+    if (g_psArrowLog++ < 2) Log("pistol slaughter: arrow marks at %.0f,%.0f size %.0f (uv scale %.3f %.3f)", cx, cy, S, U, V);
+    return true;
+}
+// v1.97 (1.96 video, 10-11 s: a locked man behind Frank in the camera line got his marks drawn on Frank's back and
+// head): Frank's feet and head are projected (0x513F50, as PsValid) - a mark inside that box is not drawn.
+static int g_psHideOnFrank = 1;
+static bool PsMarkOnFrank(float cx, float cy)
+{
+    __try {
+        DWORD ctl = *(volatile DWORD*)0x7CF804; if (!ctl) return false;
+        DWORD ch = ((DWORD (__cdecl*)(DWORD))0x4167C0)(*(volatile DWORD*)(ctl + 0x2C)); if (!ch) return false;
+        float f[3] = { *(volatile float*)(ch + 0x1C), *(volatile float*)(ch + 0x20), *(volatile float*)(ch + 0x24) };
+        float hd[3] = { f[0], f[1] + 1.85f, f[2] };
+        float fx, fy, fz, hx, hy, hz;
+        typedef char (__cdecl* Proj_t)(float*, float*, float*, float*, int);
+        if (!((Proj_t)0x513F50)(f, &fx, &fy, &fz, 0) || !((Proj_t)0x513F50)(hd, &hx, &hy, &hz, 0)) return false;
+        float h = fy - hy; if (h < 20.0f) return false;
+        float x = (fx + hx) * 0.5f, w = h * 0.2f;
+        bool on = fabsf(cx - x) < w && cy > hy - h * 0.06f && cy < fy;
+        static int nl = 0; if (on && nl++ < 3) Log("pistol slaughter: mark %.0f,%.0f is on Frank (head %.0f,%.0f feet %.0f,%.0f) - hidden", cx, cy, hx, hy, fx, fy);
+        return on;
+    } __except (1) { return false; }
+}
+static void __cdecl PsRetDraw(int* a)
+{
+    typedef void (__cdecl* Pic_t)(int, int, int, int, int, int, int, int, int, int, int, int, int, int);
+    Pic_t pic = (Pic_t)g_psRetTarget;
+    if (!g_psOn) { pic(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]); return; }
+    float k = *(volatile int*)0x913254 / 480.0f; if (k < 1.0f) k = 1.0f;
+    float W = a[3] * k, H = a[4] * k, cx = a[1] + a[3] * 0.5f, cy = a[2] + a[4] * 0.5f;
+    // v1.86 (user, Nov 25: "when no enemy is targeted I can see the reticle you are using now"): NO LOCK = the
+    // game's own idle slaughter reticle (both hands centred, the full slaughter_ret ring) in neutral grey; a LOCK =
+    // the 4 red marks. Hand from the return address (0x4C6119 right / 0x4C66AB left).
+    int hand = a[-1] == 0x4C6119 ? 0 : 1;
+    bool locked = false;
+    __try { DWORD ctl = *(volatile DWORD*)0x7CF804; locked = ctl && *(volatile int*)(ctl + (hand ? 0x548 : 0x558)) != -1; } __except (1) {}
+    if (!locked) ((void (__cdecl*)(int, int, int, int))0x510B60)(0x80, 0x80, 0x80, 0xFF);
+    if (g_psRetMode || !locked) { pic(a[0], (int)(cx - W * 0.5f), (int)(cy - H * 0.5f), (int)W, (int)H, a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]); return; }
+    if (g_psHideOnFrank && PsMarkOnFrank(cx, cy)) return;              // v1.97
+    if (g_psArrows && PsArrowMarks(cx, cy, W, a[11], a[12])) return;   // v1.89
+    static const float box[4][4] = { { 13, 0, 19, 8 }, { 13, 24, 19, 32 }, { 0, 13, 8, 19 }, { 24, 13, 32, 19 } };   // x0 y0 x1 y1 of 32
+    for (int i = 0; i < 4; ++i) {
+        const float* b = box[i];
+        int x0 = (int)(cx - W * 0.5f + W * b[0] / 32), y0 = (int)(cy - H * 0.5f + H * b[1] / 32);
+        int x1 = (int)(cx - W * 0.5f + W * b[2] / 32), y1 = (int)(cy - H * 0.5f + H * b[3] / 32);
+        // thicker marks (the reel's blobs): widen each tick 2.5x across its length, same texels (stretched)
+        if (i < 2) { int c = (x0 + x1) / 2, hw = (int)((x1 - x0) * 1.25f); x0 = c - hw; x1 = c + hw; }
+        else       { int c = (y0 + y1) / 2, hh = (int)((y1 - y0) * 1.25f); y0 = c - hh; y1 = c + hh; }
+        int u0 = a[5] + (int)((a[7] - a[5]) * b[0] / 32), v0 = a[6] + (int)((a[8] - a[6]) * b[1] / 32);
+        int u1 = a[5] + (int)((a[7] - a[5]) * b[2] / 32), v1 = a[6] + (int)((a[8] - a[6]) * b[3] / 32);
+        pic(a[0], x0, y0, x1 - x0, y1 - y0, u0, v0, u1, v1, a[9], a[10], a[11], a[12], a[13]);
+    }
+    if (g_psRetPieces++ < 2) Log("pistol slaughter: reticle %dx%d -> 4 ticks at %.0fx%.0f (k %.2f, uv %d %d %d %d)", a[3], a[4], W, H, k, a[5], a[6], a[7], a[8]);
+}
+// v1.86: with NO lock on either hand the game draws nothing (its reticle block needs a slot target), but the reel
+// shows the slaughter_ret ring when nothing is targeted (user, Nov 25) - and the game's own no-lock code centres both
+// reticles at scale 2 (0x4C5600). So during the HUD pass (Hook_ScoreHud, every frame) we draw the full ring, neutral
+// grey, at the screen centre, 32 x 2 x (screen height / 480).
+static int g_psIdleRing = 0;                                       // v1.87: [Beta] PistolSlaughterIdleRing (Deck: not liked)
+static void PsIdleReticle()
+{
+    if (!g_psOn || !g_psIdleRing) return;
+    __try {
+        DWORD ctl = *(volatile DWORD*)0x7CF804; if (!ctl) return;
+        if (*(volatile int*)(ctl + 0x558) != -1 || *(volatile int*)(ctl + 0x548) != -1) return;
+        int tex = *(volatile int*)0x66738C; if (tex == -1 || !tex) return;
+        int SW = *(volatile int*)0x913250, SH = *(volatile int*)0x913254; if (SW <= 0 || SH <= 0) return;
+        float k = SH / 480.0f; if (k < 1.0f) k = 1.0f;
+        int sz = (int)(64 * k);
+        ((void (__cdecl*)(int, int, int, int))0x510B60)(0x80, 0x80, 0x80, 0xFF);
+        typedef void (__cdecl* Pic_t)(int, int, int, int, int, int, int, int, int, int, int, int, int, int);
+        ((Pic_t)0x510C20)(tex, SW / 2 - sz / 2, SH / 2 - sz / 2, sz, sz, 0, 0, 32, 32, 0, 0,
+                          *(volatile int*)0x6766D4, *(volatile int*)0x6766D8, 0);
+    } __except (1) {}
+}
+static __declspec(naked) void Stub_RetDraw()
+{
+    __asm {
+        lea  eax, [esp + 4]
+        push eax
+        call PsRetDraw
+        add  esp, 4
+        ret
+    }
+}
+// v1.87 dev check: which gun fires (0x434D50(ch, weapon index) at 0x4C2CA0) - logs the first 12 shots in the mode.
+static int g_psFireGap = 450;                                     // v1.89: [Beta] PistolSlaughterFireGap (ms between shots)
+static int g_psFlinchOn = 1, g_psFlinchH = -1; static DWORD g_psFlinchT = 0;   // v1.98
+static int __cdecl Hook_PsFire(DWORD ch, int idx)
+{
+    static int n = 0; if (g_psOn && n < 12) { ++n; Log("pistol slaughter: fire weapon index %d (%s gun)", idx, idx ? "left" : "right"); }
+    // v1.88 (Deck: back to the enemies, camera facing them - "when I shot they were still getting killed without
+    // looking at them, punisher was shooting upwards"): in slaughter the bullet flies straight to the hand's slot
+    // target (0x501E50) wherever the gun points. A target behind Frank (the arm can't aim at him, PsTargetDir) is
+    // taken out of the slot for this one shot, so the bullet goes where the gun really points.
+    // v1.91 (Deck again: "frank having his back to the enemies and the camera facing towards the enemies and
+    // targeting them"): un-aimed shots still flew along the CAMERA ray and killed them. Now a gun does NOT FIRE when
+    // its man is behind Frank, nor (no man) when the camera looks more than 100 degrees away from Frank's front
+    // (camera rows [0x67AB78], forward = row 2; Frank's forward = row 2 of ch+0x28). Returning 0 = "no weapon this
+    // frame" (0x4C2CAE je 0x4C2F00) - the trigger just does nothing for that gun.
+    DWORD ctl = *(volatile DWORD*)0x7CF804; int slot = idx ? 0x548 : 0x558, held = -1;
+    if (g_psOn && ctl && (idx == 0 || idx == 1)) {
+        int hnd = *(volatile int*)(ctl + slot); float dir[3];
+        bool behind = false;
+        if (hnd != -1 && ((DWORD (__cdecl*)(int))0x4A8D20)(hnd)) behind = !PsTargetDir(ch, hnd, dir);
+        else {
+            volatile float* cr = (volatile float*)0x67AB78; volatile float* m = (volatile float*)(ch + 0x28);
+            float cx = cr[6], cz = cr[8], fx = m[6], fz = m[8];
+            float lc = sqrtf(cx * cx + cz * cz), lf = sqrtf(fx * fx + fz * fz);
+            if (lc > 0.1f && lf > 0.1f && (cx * fx + cz * fz) / (lc * lf) < -0.17f) behind = true;
+        }
+        if (behind) {
+            static int nb = 0; if (nb++ < 6) Log("pistol slaughter: %s gun - %s behind Frank, no shot", idx ? "left" : "right", hnd != -1 ? "target" : "camera aim");
+            return 0;
+        }
+    }
+    int res = ((int (__cdecl*)(DWORD, int))0x434D50)(ch, idx);
+    if (held != -1 && *(volatile int*)(ctl + slot) == -1) *(volatile int*)(ctl + slot) = held;
+    // v1.89 (user, Nov 25: "the firing happens a lot faster than what's in the beta footage"; reel = one gun about
+    // every 0.45 s, the two guns taking turns): weapon +0x84 = its REFIRE timer (end time in game ms [0x676BCC], -1 =
+    // none; 0x4C2CB8 waits for it). A fresh shot (new end time) is stretched to [Beta] PistolSlaughterFireGap ms for
+    // that gun. PC rig: every shot of BOTH guns runs through the left weapon's timer (+0x84 of 0x434D50(ch, 1); the
+// right one's never moves, game refire 140 ms) and the game takes turns between the guns itself - so the gap is
+// the time between ANY two shots: 450 ms = the reel. 0 = the game's own speed.
+    if (g_psOn && res && (idx == 0 || idx == 1)) __try {
+        static int seen[2] = { -1, -1 }; static int nlog = 0;
+        int now = *(volatile int*)0x676BCC; volatile int* t = (volatile int*)(res + 0x84); int v = *t;
+        if (g_psFireGap > 0 && v >= 0 && v != seen[idx] && v - now > 0 && v - now < 5000) {
+            if (g_psFlinchOn && ctl) { g_psFlinchH = *(volatile int*)(ctl + slot); g_psFlinchT = GetTickCount() + 70; }   // v1.98
+            if (v - now < g_psFireGap) *t = now + g_psFireGap;
+            seen[idx] = *t;
+            if (nlog++ < 6) Log("pistol slaughter: %s gun shot - refire was %d ms, now %d", idx ? "left" : "right", v - now, *t - now);
+        }
+    } __except (1) {}
+    return res;
+}
+static void PsInstallRetDraw()
+{
+    { BYTE* f = (BYTE*)0x4C2CA0; if (f[0] == 0xE8 && (DWORD)(0x4C2CA5 + *(int*)(f + 1)) == 0x434D50) PsCall(0x4C2CA0, (void*)Hook_PsFire); }
+    const DWORD at[2] = { 0x4C6114, 0x4C66A6 };
+    for (int i = 0; i < 2; ++i) {
+        BYTE* p = (BYTE*)at[i];
+        DWORD tgt = p[0] == 0xE8 ? at[i] + 5 + *(int*)(p + 1) : 0;
+        if (!tgt || tgt == (DWORD)Stub_RetDraw || (i == 1 && tgt != g_psRetTarget)) { Log("pistol slaughter: reticle draw %08X not as expected", at[i]); continue; }
+        g_psRetTarget = tgt;                                      // 0x510C20 or the HUD-size wrapper - chained
+        PsCall(at[i], (void*)Stub_RetDraw);
+    }
+}
+// v1.82: OWN TARGET PICKER. The game's 0x4C6BB0 only fills an EMPTY slot, scores by distance from the screen centre
+// and tests sight from ch+0x350 (high) - so both hands stayed on far enemies behind booths (their bullets hit the
+// booth) while a gunman 3 m away was never picked (PC Lucky's Bar). Every 300 ms: candidates = the game's own
+// slaughter filter 0x4BC8C0(ctl, ch, obj) + on screen (0x513F50(&pos, &x, &y, &z, 0), pos = 0x416D60(obj, &pos))
+// + clear line from GUN height (0x544240(from, to, hit, 5), true = blocked). Nearest two win; a held target stays
+// until it is no longer valid or someone at least 40 % closer shows up. Lock = write the slot + 0x4B6F50(ctl, hand)
+// (the game's lock sound / track object, as 0x4C71C0 does).
+struct PsCand { DWORD obj; int h; float d; };
+static bool PsValid(DWORD ctl, DWORD ch, DWORD o, float* dist)
+{
+    if (!o || o == ch || *(volatile int*)(o + 0x10) != 0) return false;
+    if (!((char (__cdecl*)(DWORD, DWORD, DWORD))0x4BC8C0)(ctl, ch, o)) return false;
+    float pos[3]; ((void (__cdecl*)(DWORD, float*))0x416D60)(o, pos);
+    float sx = 0, sy = 0, sz = 0;
+    if (!((char (__cdecl*)(float*, float*, float*, float*, int))0x513F50)(pos, &sx, &sy, &sz, 0)) return false;
+    float from[3] = { *(volatile float*)(ch + 0x1C), *(volatile float*)(ch + 0x20) + 1.3f, *(volatile float*)(ch + 0x24) };
+    float dx = pos[0] - from[0], dy = pos[1] - from[1], dz = pos[2] - from[2];
+    *dist = sqrtf(dx * dx + dy * dy + dz * dz);
+    if (*dist > 40.0f) return false;
+    {   // v1.88: while Frank runs (the game turns him to the run direction, PsBody can't) a man behind him is no
+        // target - the camera may still see him (Deck test). Standing, the body turns to him, so he stays valid.
+        float vx = *(volatile float*)(ch + 0x29C), vy = *(volatile float*)(ch + 0x2A0), vz = *(volatile float*)(ch + 0x2A4);
+        const volatile float* m = (const volatile float*)(ch + 0x28);
+        float hl = sqrtf(dx * dx + dz * dz);
+        if (vx * vx + vy * vy + vz * vz > 0.04f && hl > 0.01f && (dx * m[6] + dz * m[8]) / hl < -0.1f) return false;
+        // v1.96 (Deck: "when I enter slaughter mode punisher completely turns around in a 180 if I'm standing still"):
+        // standing, a man more than ~100 degrees off Frank's front is no target either, so the body never spins round.
+        if (hl > 0.01f && (dx * m[6] + dz * m[8]) / hl < -0.17f) return false;
+    }
+    static BYTE hit[512]; memset(hit, 0, sizeof(hit));
+    if (((char (__cdecl*)(float*, float*, void*, int))0x544240)(from, pos, hit, 5)) return false;
+    return true;
+}
+// v1.97 (Deck 1.96: targets "jump around rather than stay on one target until they are dead"; "if I turn the camera
+// or frank too much I lose the target"): the log showed the hands swapping targets every pick, held men dropped
+// 1 s after leaving the screen, and a 40 % closer man stealing a lock. Now a HELD target is kept while he is alive
+// and valid for slaughter (0x4BC8C0), within 45 m and no more than 150 degrees off Frank's front - on screen or
+// not; a wall between him and the gun drops him only after 1.5 s. Nobody steals a lock. A free hand takes the
+// nearest NEW man on its own side (the other side if there is none); with only one man both guns take him, and
+// when a second man shows up the hand on the far side moves over. Sides are sorted only when both hands are new.
+static DWORD g_psBlockT[2] = { 0, 0 };
+static int g_psMine[2] = { -1, -1 };     // v1.98: our own last lock per hand (the game clears a slot now and then)
+static int g_psKeepLog = 0;
+#define PS_DROP(why) { if (g_psKeepLog++ < 30) Log("pistol slaughter: %s hand drops %08X - %s", hnd ? "left" : "right", h, why); return false; }
+static bool PsKeep(DWORD ctl, DWORD ch, int h, int hnd, DWORD now)
+{
+    if (h == -1) return false;
+    DWORD o = ((DWORD (__cdecl*)(int))0x4A8D20)(h);
+    if (!o || o == ch || *(volatile int*)(o + 0x10) != 0) PS_DROP("gone");
+    // the slaughter filter refuses a man for a moment while he ducks / dives (rig: a held man dropped and taken back
+    // 300 ms later). Dead (state +0xDC 4 or the corpse flag B08 & 0x100000) = drop now; other refusals: 1 s grace.
+    static DWORD refT[2] = { 0, 0 };
+    if (!((char (__cdecl*)(DWORD, DWORD, DWORD))0x4BC8C0)(ctl, ch, o)) {
+        if (*(volatile int*)(o + 0xDC) == 4 || (*(volatile DWORD*)(o + 0xB08) & 0x100000)) { refT[hnd] = 0; PS_DROP("dead"); }
+        if (!refT[hnd]) refT[hnd] = now;
+        if (now - refT[hnd] > 1000) { refT[hnd] = 0; PS_DROP("refused by the slaughter filter 1 s"); }
+    } else refT[hnd] = 0;
+    float pos[3]; ((void (__cdecl*)(DWORD, float*))0x416D60)(o, pos);
+    float from[3] = { *(volatile float*)(ch + 0x1C), *(volatile float*)(ch + 0x20) + 1.3f, *(volatile float*)(ch + 0x24) };
+    float dx = pos[0] - from[0], dy = pos[1] - from[1], dz = pos[2] - from[2];
+    if (dx * dx + dy * dy + dz * dz > 45.0f * 45.0f) PS_DROP("over 45 m");
+    const volatile float* m = (const volatile float*)(ch + 0x28);
+    float hl = sqrtf(dx * dx + dz * dz);
+    if (hl > 0.01f && (dx * m[6] + dz * m[8]) / hl < -0.87f) PS_DROP("over 150 deg off Frank's front");
+    static BYTE hit[512]; memset(hit, 0, sizeof(hit));
+    if (!((char (__cdecl*)(float*, float*, void*, int))0x544240)(from, pos, hit, 5)) { g_psBlockT[hnd] = 0; return true; }
+    if (!g_psBlockT[hnd]) g_psBlockT[hnd] = now;
+    if (now - g_psBlockT[hnd] < 1500) return true;                     // behind a wall: 1.5 s grace
+    PS_DROP("behind a wall 1.5 s");
+}
+static float PsYawDeg(DWORD ch, int h)                                  // + = Frank's right
+{
+    float d[3]; if (h == -1 || !PsTargetDir(ch, h, d)) return 0.0f;
+    return atan2f(d[0], d[2]) * 57.2958f;
+}
+static int g_psPickLogs = 0;
+static void PsPick(DWORD ctl)
+{
+    DWORD ch = ((DWORD (__cdecl*)(DWORD))0x4167C0)(*(volatile DWORD*)(ctl + 0x2C)); if (!ch) return;
+    PsCand c[48]; int n = 0, guard = 0;
+    for (DWORD o = *(volatile DWORD*)0x6CD870; o && o != 0x6CD638 && guard < 200; o = *(volatile DWORD*)(o + 0x238), ++guard) {
+        float d; if (n < 48 && PsValid(ctl, ch, o, &d)) { c[n].obj = o; c[n].h = *(volatile int*)(o + 0x14); c[n].d = d; ++n; }
+    }
+    for (int i = 1; i < n; ++i) for (int j = i; j > 0 && c[j].d < c[j - 1].d; --j) { PsCand t = c[j]; c[j] = c[j - 1]; c[j - 1] = t; }
+    const int offs[2] = { 0x558, 0x548 };
+    int cur[2] = { *(volatile int*)(ctl + 0x558), *(volatile int*)(ctl + 0x548) };
+    DWORD now = GetTickCount();
+    // v1.98 (rig: the left hand flipped between two men with no drop): the game empties a slot by itself at times;
+    // our last lock for that hand is taken back if it is still good.
+    for (int hnd = 0; hnd < 2; ++hnd)
+        if (cur[hnd] == -1 && g_psMine[hnd] != -1) {
+            static int nl = 0; if (nl++ < 6) Log("pistol slaughter: %s slot emptied by the game - %08X taken back if still good", hnd ? "left" : "right", g_psMine[hnd]);
+            cur[hnd] = g_psMine[hnd];
+        }
+    int want[2];
+    for (int hnd = 0; hnd < 2; ++hnd) {
+        want[hnd] = PsKeep(ctl, ch, cur[hnd], hnd, now) ? cur[hnd] : -1;
+        if (want[hnd] == -1) g_psBlockT[hnd] = 0;
+    }
+    if (want[0] != -1 && want[0] == want[1]) {                          // both on one man - another one there?
+        bool other = false; for (int i = 0; i < n; ++i) if (c[i].h != want[0]) other = true;
+        if (other) { if (PsYawDeg(ch, want[0]) >= 0.0f) want[1] = -1; else want[0] = -1; }
+    }
+    bool fresh[2] = { false, false };
+    for (int hnd = 0; hnd < 2; ++hnd) {
+        if (want[hnd] != -1) continue;
+        int own = -1, any = -1;
+        for (int i = 0; i < n; ++i) {
+            if (c[i].h == want[hnd ^ 1]) continue;
+            if (any < 0) any = i;
+            float y = PsYawDeg(ch, c[i].h);
+            if (own < 0 && (hnd == 0 ? y > -g_psCrossLim : y < g_psCrossLim)) own = i;
+        }
+        int b = own >= 0 ? own : any;
+        if (b >= 0) { want[hnd] = c[b].h; fresh[hnd] = true; }
+    }
+    for (int hnd = 0; hnd < 2; ++hnd) if (want[hnd] == -1 && want[hnd ^ 1] != -1) want[hnd] = want[hnd ^ 1];   // one man: both guns
+    if (fresh[0] && fresh[1] && want[0] != want[1] && PsYawDeg(ch, want[0]) < PsYawDeg(ch, want[1]) - 3.0f) {
+        int t = want[0]; want[0] = want[1]; want[1] = t;
+        static int ns = 0; if (ns++ < 6) Log("pistol slaughter: hands swap targets (each takes the man on its side)");
+    }
+    // v1.84 (user, Nov 25: "it's like a chain"): CHAIN (default) - the head stays on the man it looks at until he is
+    // gone, then turns to the OTHER hand's target (the one already locked) while the freed hand locks someone new.
+    // First look = the nearer target. [Beta] PistolSlaughterLook=1: v1.83 rule, always the FARTHER of the two.
+    if (g_psLookMode == 0) {
+        if (g_psLook == -1 || (g_psLook != want[0] && g_psLook != want[1])) {
+            int keep = -1;                                            // the target that was already locked before
+            for (int hnd = 0; hnd < 2; ++hnd) if (want[hnd] != -1 && want[hnd] == cur[hnd]) keep = want[hnd];
+            if (keep == -1) {                                         // both new: the nearer one
+                float bd = 1e9f;
+                for (int hnd = 0; hnd < 2; ++hnd) for (int i = 0; i < n; ++i) if (c[i].h == want[hnd] && c[i].d < bd) { bd = c[i].d; keep = want[hnd]; }
+                if (keep == -1) keep = want[0] != -1 ? want[0] : want[1];
+            }
+            g_psLook = keep;
+        }
+    } else {
+        float dl[2] = { -1, -1 };
+        for (int hnd = 0; hnd < 2; ++hnd) {
+            if (want[hnd] == -1) continue;
+            DWORD o = ((DWORD (__cdecl*)(int))0x4A8D20)(want[hnd]); if (!o) continue;
+            float dx = *(volatile float*)(o + 0x1C) - *(volatile float*)(ch + 0x1C), dz = *(volatile float*)(o + 0x24) - *(volatile float*)(ch + 0x24);
+            dl[hnd] = dx * dx + dz * dz;
+        }
+        g_psLook = dl[0] < 0 && dl[1] < 0 ? -1 : (dl[1] > dl[0] ? want[1] : want[0]);
+    }
+    { static int lastLook = -2; if (g_psLook != lastLook && g_psPickLogs < 40) Log("pistol slaughter: head looks at %08X", g_psLook); lastLook = g_psLook; }
+    for (int hnd = 0; hnd < 2; ++hnd) {
+        g_psMine[hnd] = want[hnd];
+        if (want[hnd] == *(volatile int*)(ctl + offs[hnd])) continue;
+        if (want[hnd] == cur[hnd]) { *(volatile int*)(ctl + offs[hnd]) = want[hnd]; continue; }   // taken back, quietly
+        *(volatile int*)(ctl + offs[hnd]) = want[hnd];
+        if (want[hnd] != -1) {
+            ((void (__cdecl*)(DWORD, int))0x4B6F50)(ctl, hnd);
+            *(volatile float*)(ctl + (hnd ? 0x554 : 0x564)) = 2.0f;   // v1.83: new lock = reticle starts big, the HUD tightens it
+        }
+        if (g_psPickLogs++ < 40) Log("pistol slaughter: %s hand -> %08X (%d in sight)", hnd ? "left" : "right", want[hnd], n);
+    }
+}
+// v1.82 dev: why an enemy is not picked - every 2 s logs each living character near Frank with the slaughter
+// filter result 0x4BC8C0(ctl, ch, obj) and the fields it tests (+0xDC state 1/2/4 refused in slaughter, +0xB08 &
+// 0x100000, +0x84 & 4). Character list 0x6CD870, next +0x238, end 0x6CD638.
+static int g_psDiagN = 0; static DWORD g_psDiagT = 0;
+static void PsDiag(DWORD ctl)
+{
+    DWORD now = GetTickCount(); if (g_psDiagN >= 2 || (int)(now - g_psDiagT) < 2000) return;
+    g_psDiagT = now; ++g_psDiagN;
+    DWORD ch = ((DWORD (__cdecl*)(DWORD))0x4167C0)(*(volatile DWORD*)(ctl + 0x2C)); if (!ch) return;
+    int n = 0;
+    for (DWORD o = *(volatile DWORD*)0x6CD870; o && o != 0x6CD638 && n < 40; o = *(volatile DWORD*)(o + 0x238), ++n) {
+        if (o == ch) continue;
+        float dx = *(volatile float*)(o + 0x1C) - *(volatile float*)(ch + 0x1C), dz = *(volatile float*)(o + 0x24) - *(volatile float*)(ch + 0x24);
+        float dist = sqrtf(dx * dx + dz * dz); if (dist > 30.0f) continue;
+        char ok = ((char (__cdecl*)(DWORD, DWORD, DWORD))0x4BC8C0)(ctl, ch, o);
+        Log("pistol slaughter diag: %08X h %08X %.1f m type %d state(+DC) %d B08 %08X 84 %08X health %.0f -> %s%s%s",
+            o, *(volatile DWORD*)(o + 0x14), dist, *(volatile int*)(o + 0x10), *(volatile int*)(o + 0xDC),
+            *(volatile DWORD*)(o + 0xB08), *(volatile DWORD*)(o + 0x84), *(volatile float*)(o + 0x288), ok ? "OK" : "refused",
+            *(volatile int*)(ctl + 0x558) == (int)*(volatile DWORD*)(o + 0x14) ? " [right]" : "",
+            *(volatile int*)(ctl + 0x548) == (int)*(volatile DWORD*)(o + 0x14) ? " [left]" : "");
+    }
+}
+// v1.79: both per-hand reticles RED like the reel (right tint 0x80,0x80,0x80 pushes at 0x4C607B / 0x4C6080 / 0x4C6085).
+static void PsTint(bool red)
+{
+    static const BYTE grey = 0x80, zero = 0, redv = 0xBE;
+    if (*(BYTE*)0x4C607A != 0x68 || *(BYTE*)0x4C607F != 0x68 || *(BYTE*)0x4C6084 != 0x68) return;
+    PsWrite(0x4C607B, red ? &zero : &grey, 1); PsWrite(0x4C6080, red ? &zero : &grey, 1); PsWrite(0x4C6085, red ? &redv : &grey, 1);
+}
+// v1.81 TEST (user, Nov 25: "more like late game - subtle black and white with Punisher and enemies still in colour").
+// FOUND: retail already does that. In slaughter (+0x1F3) the character draw turns alpha writes on (0x430E7D / 0x43102C,
+// flagged corpses 0x41551E / 0x415D7D) and the B&W shader keeps colour where the frame alpha > 0.3 - but only with a
+// 32-bit back buffer WITH alpha. "Resolution Bit Depth" 16 (registry; the launcher's default) gives R5G6B5 + the
+// 16-bit shader slaughter_mode_16 (no colour kept, not even blood). Fix = [Display] AlphaBackBuffer (below).
+// Our part for the pistol mode: the B&W strength (pushed into 0x514BC0 at 0x45D795, 1.0) scaled by
+// [Developer] PistolSlaughterGrey while the pistol mode is on.
+static void PsCall(DWORD at, void* fn)
+{
+    BYTE b[5] = { 0xE8 }; *(DWORD*)(b + 1) = (DWORD)fn - (at + 5); PsWrite(at, b, 5);
+}
+static float g_psStrength = 1.0f;
+// v1.97 (user: "when it starts and ends it's very abrupt. Maybe we can work the retail start and stop into this"):
+// our start / end were an instant switch (the reel cuts both with title cards). Retail pieces used now, [Beta]
+// PistolSlaughterTransitions=1: the retail screen pulse 0x512780(0.55, 0, 7) (start 0x4C1662 and end 0x4B8545), the
+// retail start effect 0x40E5C0([0x61FB88], room ch+0x98, pos ch+0x1C, frame ch+0x28, 0, -1, -1, -1) (0x4C1A88), the
+// black-and-white strength fading in over 0.5 s and out over 0.7 s, slow motion ramping the same way and the level
+// music coming back over the fade-out. (The retail start / end ANIMS put the guns away for knives - not usable.)
+static int g_psTrans = 1, g_psFadeDir = 0; static float g_psFade = 1.0f; static DWORD g_psFadeT0 = 0; static float g_psMusBack = -1.0f;
+// v1.81 TEST: the "keep colour" test of the B&W shader reads the frame's ALPHA. The game asks for an A8R8G8B8 back
+// buffer only in true full screen (0x511E2C); windowed / borderless (how the Widescreen Fix and the Deck run it) takes
+// the desktop format (0x511DCC, X8R8G8B8 = no alpha) -> blood and characters can never keep their colour in B&W.
+// [Display] AlphaBackBuffer=1: X8R8G8B8 (22) -> A8R8G8B8 (21) there. EAX (the original format) stays for the checks.
+static __declspec(naked) void Stub_BackBufferFormat()
+{
+    __asm {
+        push eax
+        cmp  eax, 22
+        jne  store
+        mov  eax, 21
+    store:
+        mov  dword ptr ds:[0x913C58], eax
+        pop  eax
+        ret
+    }
+}
+static void __cdecl Stub_BwStrength(float s)         // replaces call 0x514BC0(strength) at 0x45D79A
+{
+    if (g_psOn || g_psFadeDir < 0) s *= g_psStrength * g_psFade;     // v1.97: fades
+    ((void (__cdecl*)(float))0x514BC0)(s);
+}
+static bool g_psHooks = false;
+static void PsInstallHooks()
+{
+    if (g_psHooks) return;
+    g_psHooks = true;
+    static const BYTE want[6] = { 0x8B, 0x44, 0x24, 0x10, 0x50, 0xE8 };
+    if (memcmp((void*)0x45D795, want, 6)) { Log("pistol slaughter: B&W strength hook - code not as expected"); return; }
+    PsCall(0x45D79A, (void*)Stub_BwStrength);    // 0x45D795: mov eax,[esp+0x10]; push eax; call 0x514BC0
+    Log("pistol slaughter: black-and-white strength %.2f", g_psStrength);
+}
+// v1.88 (user, Nov 25: "in the beta footage when he is targeting straight on his arms are fully extended, kinda like
+// when he fine aims"): STRAIGHT ARMS. Animation records = static array 0xC9C988..0xCB8B88, 0x24 each (name 0x18,
+// +0x1C = animation data). While the mode is on, Frank's dual-pistol STAND record (pnsh_dpst_stand.rfa) plays the
+// dual-pistol FINE AIM data (pnsh_dpst_aim.rfa, arms out straight); walking / running keep their own (slight elbow
+// bend, as in the reel). Tested live on PC: the switch shows at once. [Beta] PistolSlaughterStraightArms (default 1).
+static DWORD g_psStandRec = 0, g_psAimRec = 0, g_psStandOrig = 0;
+static void PsStraightArms(bool on)
+{
+    __try {
+        if (!g_psStandRec) {
+            for (DWORD r = 0xC9C988; r < 0xCB8B88 && *(const char*)r; r += 0x24) {
+                if (!strcmp((const char*)r, "pnsh_dpst_stand.rfa")) g_psStandRec = r;
+                else if (!strcmp((const char*)r, "pnsh_dpst_aim.rfa")) g_psAimRec = r;
+            }
+            if (!g_psStandRec || !g_psAimRec) { g_psStandRec = 1; Log("pistol slaughter: straight arms - animations not found"); return; }
+            Log("pistol slaughter: straight arms - stand %08X, fine aim %08X", g_psStandRec, g_psAimRec);
+        }
+        if (g_psStandRec == 1) return;
+        volatile DWORD* s = (volatile DWORD*)(g_psStandRec + 0x1C); DWORD aim = *(volatile DWORD*)(g_psAimRec + 0x1C);
+        if (on && g_psStraight && aim) { if (*s != aim) { g_psStandOrig = *s; *s = aim; } }
+        else if (g_psStandOrig) { if (*s == aim) *s = g_psStandOrig; g_psStandOrig = 0; }
+    } __except (1) {}
+}
+// v1.89 (user, Nov 25: "currently the normal level music plays"): SLAUGHTER MUSIC. skeleton.tbl's slaughter_start /
+// slaughter_end still call the sounds "SL Mode" / "SL Mode End", which only the 2004 PS2 demo's music.tbl defined
+// (SFX_SL_MODE_1 = 24 s track, end = SFX_SL_MODE_2 = 7.8 s sting); both wav files are still in the PC audio.vpp.
+// Played by file name the way the game plays its briefing voices: id = 0x53A4F0(name, 5.0, 10.0, 1.0, 1, 0), play
+// handle = 0x53BC70(id, 0, 0, 1.0, 3, 1), stop = 0x53A900(handle). Level music is turned down meanwhile with the
+// game's own slaughter music volume 0x53A6E0 (value [0x6775E4]; retail slaughter uses 0.5), restored after.
+// v1.91 (Deck: "hard to hear as the normal stage music plays on top of it"): [0x6775E4] is not the music. The level
+// music is a STREAM (0x53BFF0 plays it, music manager 0x535B30 / 0x535BB0; retail knife slaughter swaps it for
+// SL_BG_<lvl>_<n> at 0x4C16F5); its volume = 0x53C330(v), value [0xE6173C] (the manager's fades set it). Now set to
+// 0 while the mode runs (again each tick, in case a fade raised it) and put back at the end.
+// [Beta] PistolSlaughterMusic=1. RECOIL: the fire anim chooser 0x41AA10 plays no fire anim in slaughter (0x41AC8D
+// jne 0x41ACA9 = 75 1A); NOPed while the mode is on, so Frank's dual-pistol fire / alt-fire anims play.
+// [Beta] PistolSlaughterRecoil=1.
+static int g_psMusic = 1, g_psRecoil = 1, g_psMusH = -1; static DWORD g_psMusT = 0; static float g_psMusVol = -1.0f;
+static int PsPlayWav(const char* f)
+{
+    int id = ((int (__cdecl*)(const char*, float, float, float, int, int))0x53A4F0)(f, 5.0f, 10.0f, 1.0f, 1, 0);
+    if (id == -1) return -1;
+    return ((int (__cdecl*)(int, int, int, float, int, int))0x53BC70)(id, 0, 0, 1.0f, 3, 1);
+}
+static void PsMusic(int mode)                                      // 1 = start, 2 = keep going (tick), 0 = end
+{
+    if (!g_psMusic) return;
+    __try {
+        if (mode == 1) {
+            if (g_psMusVol < 0) { g_psMusVol = *(volatile float*)0xE6173C; if (!(g_psMusVol > 0.05f && g_psMusVol <= 1.0f)) g_psMusVol = 1.0f; }
+            ((void (__cdecl*)(float))0x53C330)(0.0f);
+            g_psMusH = PsPlayWav("SFX_SL_MODE_1.wav"); g_psMusT = GetTickCount();
+            Log("pistol slaughter: music SFX_SL_MODE_1 (handle %d), level music %.2f -> 0", g_psMusH, g_psMusVol);
+        } else if (mode == 2) {
+            if (*(volatile float*)0xE6173C != 0.0f) ((void (__cdecl*)(float))0x53C330)(0.0f);   // a game fade may raise it again
+            if (GetTickCount() - g_psMusT >= 24000) {                // the track is 24.0 s - start it again
+                if (g_psMusH != -1) ((void (__cdecl*)(int))0x53A900)(g_psMusH);
+                g_psMusH = PsPlayWav("SFX_SL_MODE_1.wav"); g_psMusT = GetTickCount();
+            }
+        } else {
+            if (g_psMusH != -1) ((void (__cdecl*)(int))0x53A900)(g_psMusH);
+            g_psMusH = -1;
+            int h = PsPlayWav("SFX_SL_MODE_2.wav");
+            if (g_psTrans && g_psMusVol >= 0) g_psMusBack = g_psMusVol;     // v1.97: PsFadeTick brings it back
+            else if (g_psMusVol >= 0) ((void (__cdecl*)(float))0x53C330)(g_psMusVol);
+            Log("pistol slaughter: music end sting SFX_SL_MODE_2 (handle %d), level music back to %.2f", h, g_psMusVol);
+            g_psMusVol = -1.0f;
+        }
+    } __except (1) { Log("pistol slaughter: music - exception"); }
+}
+// v1.91: QUICK KILLS. In slaughter the QK picker 0x4C83F0 keeps only Slaughter (knife) kills: 0x4C8955 / 0x4C89EC
+// read +0x1F3 (8A 81 F3 01 00 00 / 8A 90 F3 01 00 00). While the pistol mode is on both reads give 0
+// (xor al,al / xor dl,dl + NOPs), so Frank gets his NORMAL quick kills (the 2004 pistol mode's own 4 kills -
+// pnsh_sm_gut / kickrip / groinkick / cutlegs - are missing in every build). [Beta] PistolSlaughterNormalQK=1.
+static int g_psNormalQK = 1;
+static void PsQkPatch(bool on)
+{
+    static const BYTE oA[6] = { 0x8A, 0x81, 0xF3, 0x01, 0x00, 0x00 }, oD[6] = { 0x8A, 0x90, 0xF3, 0x01, 0x00, 0x00 };
+    static const BYTE nA[6] = { 0x32, 0xC0, 0x90, 0x90, 0x90, 0x90 }, nD[6] = { 0x32, 0xD2, 0x90, 0x90, 0x90, 0x90 };
+    // v1.95 (Deck: a quick kill "kicks me out of the mode"): after a kill (ch+0x860 back to -1) the step at
+    // 0x4E4F4F ends slaughter (0x4B6FA0 at 0x4E4FF4) unless the knife mode's timers ctl+0x1690 / +0x1694 run -
+    // the pistol mode never sets them. That call (E8 -> 0x4B6FA0; args pushed / popped around it) is NOPed while on.
+    {
+        static BYTE orig[5]; static bool have = false; static const BYTE nop5[5] = { 0x90, 0x90, 0x90, 0x90, 0x90 };
+        BYTE* q = (BYTE*)0x4E4FF4;
+        if (!have && q[0] == 0xE8 && (DWORD)(0x4E4FF9 + *(int*)(q + 1)) == 0x4B6FA0) { memcpy(orig, q, 5); have = true; }
+        if (have) {
+            if (on && q[0] == 0xE8) PsWrite(0x4E4FF4, nop5, 5);
+            else if (!on && q[0] == 0x90) PsWrite(0x4E4FF4, orig, 5);
+        }
+    }
+    if (on && g_psNormalQK) {
+        if (!memcmp((void*)0x4C8955, oA, 6)) PsWrite(0x4C8955, nA, 6);
+        if (!memcmp((void*)0x4C89EC, oD, 6)) PsWrite(0x4C89EC, nD, 6);
+    } else {
+        if (!memcmp((void*)0x4C8955, nA, 6)) PsWrite(0x4C8955, oA, 6);
+        if (!memcmp((void*)0x4C89EC, nD, 6)) PsWrite(0x4C89EC, oD, 6);
+    }
+}
+static void PsRecoil(bool on)
+{
+    PsQkPatch(on);                                                   // v1.91 (same on / off points)
+    static const BYTE orig[2] = { 0x75, 0x1A }, nop2[2] = { 0x90, 0x90 };
+    if (on && g_psRecoil) { if (!memcmp((void*)0x41AC8D, orig, 2)) PsWrite(0x41AC8D, nop2, 2); }
+    else if (!memcmp((void*)0x41AC8D, nop2, 2)) PsWrite(0x41AC8D, orig, 2);
+}
+static void PsCamera(bool on);                                   // v1.98 (below)
+static int g_psFlash = 0;   // v1.100: [Beta] PistolSlaughterStartFlash (Deck 1.99: "not a fan of the pulsing screen" - the reel has none)
+static void PsPulse(bool start)
+{
+    if (!g_psFlash) return;
+    __try {
+        ((void (__cdecl*)(float, int, int))0x512780)(0.55f, 0, 7);
+        if (!start) return;
+        DWORD ctl = *(volatile DWORD*)0x7CF804; if (!ctl) return;
+        DWORD ch = ((DWORD (__cdecl*)(DWORD))0x4167C0)(*(volatile DWORD*)(ctl + 0x2C)); if (!ch) return;
+        int id = *(volatile int*)0x61FB88;
+        if (id > 0) ((int (__cdecl*)(int, DWORD, DWORD, DWORD, int, int, int, int))0x40E5C0)(id, *(volatile DWORD*)(ch + 0x98), ch + 0x1C, ch + 0x28, 0, -1, -1, -1);
+        static int nl = 0; if (nl++ < 2) Log("pistol slaughter: start pulse + retail start effect (id %d)", id);
+    } __except (1) { Log("pistol slaughter: start / end pulse - exception"); }
+}
+static void PsFadeTick()
+{
+    if (!g_psFadeDir) return;
+    __try {
+        DWORD ctl = *(volatile DWORD*)0x7CF804;
+        float k = (GetTickCount() - g_psFadeT0) / (g_psFadeDir > 0 ? 500.0f : 700.0f); if (k > 1.0f) k = 1.0f;
+        if (g_psFadeDir > 0) {
+            if (!g_psOn) { g_psFadeDir = 0; g_psFade = 1.0f; return; }
+            g_psFade = k; *(volatile float*)0x6769FC = 1.0f + (g_psSlow - 1.0f) * k;
+            if (k >= 1.0f) g_psFadeDir = 0;
+            return;
+        }
+        if (g_psOn || !ctl || *(volatile BYTE*)(ctl + 0x1F3)) {          // started again / retail knives / level gone
+            g_psFadeDir = 0; g_psFade = 1.0f;
+            if (!ctl && g_psMusBack >= 0) { ((void (__cdecl*)(float))0x53C330)(g_psMusBack); g_psMusBack = -1.0f; }
+            return;
+        }
+        g_psFade = 1.0f - k;
+        *(volatile BYTE*)0x70E231 = k < 1.0f ? 1 : 0;
+        *(volatile float*)0x6769FC = g_psSlow + (1.0f - g_psSlow) * k;
+        if (g_psMusBack >= 0) ((void (__cdecl*)(float))0x53C330)(g_psMusBack * k);
+        if (k >= 1.0f) { g_psFadeDir = 0; g_psFade = 1.0f; g_psMusBack = -1.0f; Log("pistol slaughter: fade-out done"); }
+    } __except (1) { g_psFadeDir = 0; g_psFade = 1.0f; }
+}
+static void PsSet(bool on)
+{
+    DWORD ctl = *(volatile DWORD*)0x7CF804; if (!ctl) return;
+    static const BYTE jmpB = 0xEB, jeB = 0x74, nops[6] = { 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 };
+    if (on) {
+        if (*(BYTE*)0x4C2C81 != 0x74 || *(BYTE*)0x4C5C71 != 0x0F) { Log("pistol slaughter: code not as expected - not started"); return; }
+        memcpy(g_psHudOrig, (void*)0x4C5C71, 6);
+        PsWrite(0x4C2C81, &jmpB, 1); PsWrite(0x4C5C71, nops, 6);
+        // v1.87 (Deck: "I can only shoot from the right hand gun"): fire 0x4C2A30 picks the LEFT gun for hand 1 only
+        // when not in slaughter (0x4C2AF5 test +0x1F3; jne 0x4C2B19 at 0x4C2AFD = 75 1A) -> NOPs while on.
+        if (*(BYTE*)0x4C2AFD == 0x75 && *(BYTE*)0x4C2AFE == 0x1A) PsWrite(0x4C2AFD, nops, 2);
+        *(volatile BYTE*)(ctl + 0x1F3) = 1;
+        *(volatile BYTE*)0x70E231 = 1;
+        *(volatile float*)0x6769FC = g_psTrans ? 1.0f : g_psSlow;       // v1.97: ramps in PsFadeTick
+        if (g_psTrans) { g_psFadeDir = 1; g_psFadeT0 = GetTickCount(); g_psFade = 0.0f; PsPulse(true); } else g_psFade = 1.0f;
+        if (!g_psFromButton && *(volatile float*)(ctl + 0x168C) < 10.0f) *(volatile float*)(ctl + 0x168C) = 10.0f;
+        PsTint(true);                                                // v1.79
+        PsInstallHooks();                                            // v1.81
+        { static bool head = false; if (!head) { head = true; PsInstallHead(); PsInstallRetDraw(); } }   // v1.83 / v1.85
+        g_psOn = 1; g_psNextPick = 0; g_psBodyT = 0; g_psDiagN = 0; g_psMine[0] = g_psMine[1] = -1;
+        PsRecoil(true); PsMusic(1);                                  // v1.89
+        PsCamera(true);                                              // v1.98
+        Log("pistol slaughter: ON (slow-mo %.2f, %s)", g_psSlow, g_psFromButton ? "Slaughter button, the meter runs down" : "dev key");
+    } else {
+        ((void (__cdecl*)(DWORD, int))0x4C5690)(ctl, 2);
+        *(volatile BYTE*)(ctl + 0x1F3) = 0;
+        if (g_psTrans && g_psOn) { g_psFadeDir = -1; g_psFadeT0 = GetTickCount(); g_psFade = 1.0f; PsPulse(false); }   // v1.97
+        else { *(volatile BYTE*)0x70E231 = 0; *(volatile float*)0x6769FC = 1.0f; }
+        if (*(BYTE*)0x4C2C81 == 0xEB) PsWrite(0x4C2C81, &jeB, 1);
+        if (*(BYTE*)0x4C2AFD == 0x90) { static const BYTE j[2] = { 0x75, 0x1A }; PsWrite(0x4C2AFD, j, 2); }   // v1.87
+        if (*(BYTE*)0x4C5C71 == 0x90) PsWrite(0x4C5C71, g_psHudOrig, 6);
+        PsTint(false);
+        PsStraightArms(false);                                       // v1.88
+        PsRecoil(false); if (g_psOn) PsMusic(0);                     // v1.89
+        PsCamera(false);                                             // v1.98
+        g_psOn = 0; g_psLook = -1; g_psOffT = GetTickCount(); g_psSusp = 0;   // v1.95 / v1.96
+        Log("pistol slaughter: OFF");
+    }
+}
+// v1.82: THE SLAUGHTER BUTTON. [Beta] PistolSlaughter2004=1: pressing Slaughter (player action 31, dispatcher
+// 0x4C0480(ctl, action, ...)) with DUAL PISTOLS out (anim set 15) and the game's own start conditions met (not in
+// slaughter, no start lock ctl+0x28 & 0x10000, meter ctl+0x168C >= 2.0 [0x5F7EC8]) starts the pistol mode instead
+// of the knives. The meter runs down as usual (the slaughter player update drains it and ends the mode below 0.4;
+// PistolSlaughterTick sees +0x1F3 go and restores everything). Pressing Slaughter again while on does nothing.
+// Other weapons: the retail knife mode, untouched. Hook = jmp at the dispatcher start (8 bytes: sub esp,0x44 /
+// mov eax,[0x6798E8]).
+static bool __cdecl PsButton(DWORD ctl)
+{
+    __try {
+        if (!g_psBeta || !ctl || ctl != *(volatile DWORD*)0x7CF804) return false;
+        if (g_psOn) {                                                  // v1.87: Slaughter again = end the mode (an
+            DWORD now = GetTickCount();                                 // unlimited meter never ends it - Deck)
+            static DWORD last = 0; if (now - last > 400) { last = now; Log("pistol slaughter: Slaughter pressed again - mode ended"); PsSet(false); }
+            return true;
+        }
+        // v1.95 (Deck: "if I try and go back in right away I go into normal slaughter mode"): within 3 s of the
+        // pistol mode ending, a kill / end anim may still hold another anim set - still the pistol mode then.
+        if (PlayerAnimSet() != 15) return false;                       // not dual pistols -> the knives (v1.96: the
+                                                                       // v1.95 3 s rule gave knife kills - removed)
+        if (*(volatile BYTE*)(ctl + 0x1F3) || (*(volatile DWORD*)(ctl + 0x28) & 0x10000)) return false;
+        if (*(volatile float*)(ctl + 0x168C) < *(volatile float*)0x5F7EC8) return false;   // the game says "not enough"
+        g_psFromButton = 1; PsSet(true);
+        return g_psOn != 0;
+    } __except (1) { return false; }
+}
+// v1.96 (Deck 1.95: still kicked out after a quick kill, then knife Slaughter kills): the QUICK KILL button (player
+// action 22) in the pistol mode PAUSES the mode - +0x1F3 off, so the game picks and plays a NORMAL kill in normal
+// state (no slaughter end after it, the weapon can be re-drawn - weapon switch is refused in slaughter, 0x4DCFA0,
+// which kept Frank on one pistol and ended the mode). Music, slow motion, filter stay. PistolSlaughterTick turns
+// +0x1F3 back on once the kill is over (ch+0x860 = -1) and the anim set is dual pistols again (15); after 10 s
+// without that the mode ends. A press with no kill in reach resumes on the next tick.
+static void __cdecl PsQkPress(DWORD ctl)
+{
+    __try {
+        if (!g_psOn || g_psSusp || !ctl || ctl != *(volatile DWORD*)0x7CF804) return;
+        g_psSusp = 1; g_psSuspT = GetTickCount();
+        *(volatile BYTE*)(ctl + 0x1F3) = 0;
+        static int n = 0; if (n++ < 8) Log("pistol slaughter: quick kill button - mode paused for the kill");
+    } __except (1) {}
+}
+static __declspec(naked) void Stub_Action()
+{
+    __asm {
+        cmp  dword ptr [esp + 8], 22
+        jne  chk31
+        pushad
+        push dword ptr [esp + 0x24]
+        call PsQkPress
+        add  esp, 4
+        popad
+        jmp  orig
+    chk31:
+        cmp  dword ptr [esp + 8], 31
+        jne  orig
+        pushad
+        push dword ptr [esp + 0x24]
+        call PsButton
+        add  esp, 4
+        test al, al
+        popad
+        jz   orig
+        xor  eax, eax
+        ret
+    orig:
+        sub  esp, 0x44
+        mov  eax, dword ptr ds:[0x6798E8]
+        push 0x4C0488
+        ret
+    }
+}
+static void PsInstallButton()
+{
+    static const BYTE want[8] = { 0x83, 0xEC, 0x44, 0xA1, 0xE8, 0x98, 0x67, 0x00 };
+    if (memcmp((void*)0x4C0480, want, 8)) { Log("pistol slaughter: Slaughter button hook - code not as expected"); return; }
+    BYTE b[8] = { 0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90 }; *(DWORD*)(b + 1) = (DWORD)Stub_Action - (0x4C0480 + 5);
+    PsWrite(0x4C0480, b, 8);
+    Log("pistol slaughter: 2004 pistol Slaughter Mode on the Slaughter button (dual pistols)");
+}
+// v1.98 (overnight, "surprise me"): ENEMY FLINCH. Retail still has the slaughter hit reactions for men -
+// skeleton.tbl "Slaughter Mode" group: actions slaughter_flinch_front / back (305 / 306 = male_sm_flinch_fr / bk.rfa)
+// - and the code that played them (0x50A03C front / 0x50A0E7 back) is orphaned (Ghidra: in no function). Its two
+// calls are replayed on a pistol hit: anim = 0x418CC0(*(man+0x260)+0xCC, 10, 0x131 / 0x132) (-> 0x418AA0(table,
+// action + 0x66)), then 0x529640(man mesh +0x94, anim, 1.0, 0, 0). 70 ms after a fresh shot, if the man is still
+// alive and valid; front / back from his facing; at most every 0.5 s per man. [Beta] PistolSlaughterFlinch=1.
+static void PsFlinchTick(DWORD ctl, DWORD ch)
+{
+    if (g_psFlinchH == -1 || (int)(GetTickCount() - g_psFlinchT) < 0) return;
+    int h = g_psFlinchH; g_psFlinchH = -1;
+    __try {
+        DWORD o = ((DWORD (__cdecl*)(int))0x4A8D20)(h);
+        if (!o || o == ch || *(volatile int*)(o + 0x10) != 0 || *(volatile int*)(o + 0xDC) == 4) return;
+        if (!((char (__cdecl*)(DWORD, DWORD, DWORD))0x4BC8C0)(ctl, ch, o)) return;
+        static int lastH[8]; static DWORD lastT[8]; static int rr = 0; DWORD now = GetTickCount();
+        for (int i = 0; i < 8; ++i) if (lastH[i] == h && now - lastT[i] < 500) return;
+        lastH[rr] = h; lastT[rr] = now; rr = (rr + 1) & 7;
+        DWORD tset = *(volatile DWORD*)(o + 0x260); if (!tset) return;
+        DWORD tbl = *(volatile DWORD*)(tset + 0xCC), mesh = *(volatile DWORD*)(o + 0x94); if (!tbl || !mesh) return;
+        const volatile float* m = (const volatile float*)(o + 0x28);
+        float dx = *(volatile float*)(ch + 0x1C) - *(volatile float*)(o + 0x1C), dz = *(volatile float*)(ch + 0x24) - *(volatile float*)(o + 0x24);
+        bool front = dx * m[6] + dz * m[8] >= 0.0f;
+        DWORD anim = ((DWORD (__cdecl*)(DWORD, int, int))0x418CC0)(tbl, 10, front ? 0x131 : 0x132);
+        static int nl = 0;
+        if (!anim) { if (nl++ < 4) Log("pistol slaughter: flinch - no %s anim for %08X", front ? "front" : "back", h); return; }
+        ((void (__cdecl*)(DWORD, DWORD, float, int, int))0x529640)(mesh, anim, 1.0f, 0, 0);
+        if (nl++ < 6) Log("pistol slaughter: %08X flinches (%s, anim %08X)", h, front ? "front" : "back", anim);
+    } __except (1) { static int ne = 0; if (ne++ < 3) Log("pistol slaughter: flinch - exception"); }
+}
+// v1.98: PER-HAND TARGET BUTTONS (the PS2 demo's cut "Slaughter Target Left / Right" controls). In the pistol mode
+// D-pad LEFT moves the LEFT gun to the next man to the left, D-pad RIGHT moves the RIGHT gun to the next man to
+// the right (wraps round; keyboard [ and ]). The D-pad switches weapons otherwise, which slaughter refuses anyway.
+// The new lock is held like any other (PsKeep). [Beta] PistolSlaughterTargetButtons=1.
+static int g_psTgtBtn = 1;
+static void PsCycle(DWORD ctl, int hnd)
+{
+    DWORD ch = ((DWORD (__cdecl*)(DWORD))0x4167C0)(*(volatile DWORD*)(ctl + 0x2C)); if (!ch) return;
+    const int offs[2] = { 0x558, 0x548 };
+    int cur = *(volatile int*)(ctl + offs[hnd]), other = *(volatile int*)(ctl + offs[hnd ^ 1]);
+    float y0 = cur != -1 ? PsYawDeg(ch, cur) : (hnd == 0 ? -999.0f : 999.0f);
+    int best = -1, wrap = -1; float bestY = 0, wrapY = 0, guard = 0;
+    for (DWORD o = *(volatile DWORD*)0x6CD870; o && o != 0x6CD638 && guard < 200; o = *(volatile DWORD*)(o + 0x238), ++guard) {
+        float d; if (!PsValid(ctl, ch, o, &d)) continue;
+        int h = *(volatile int*)(o + 0x14); if (h == cur || h == other) continue;
+        float y = PsYawDeg(ch, h);
+        if (hnd == 0) {                                               // right gun: next man to the right
+            if (y > y0 + 1.0f && (best < 0 || y < bestY)) { best = h; bestY = y; }
+            if (wrap < 0 || y < wrapY) { wrap = h; wrapY = y; }
+        } else {                                                      // left gun: next man to the left
+            if (y < y0 - 1.0f && (best < 0 || y > bestY)) { best = h; bestY = y; }
+            if (wrap < 0 || y > wrapY) { wrap = h; wrapY = y; }
+        }
+    }
+    int pick = best != -1 ? best : wrap;
+    if (pick == -1) { Log("pistol slaughter: %s target button - nobody else in sight", hnd ? "left" : "right"); return; }
+    *(volatile int*)(ctl + offs[hnd]) = pick; g_psMine[hnd] = pick;
+    ((void (__cdecl*)(DWORD, int))0x4B6F50)(ctl, hnd);
+    *(volatile float*)(ctl + (hnd ? 0x554 : 0x564)) = 2.0f;
+    g_psBlockT[hnd] = 0;
+    static int nl = 0; if (nl++ < 12) Log("pistol slaughter: %s target button -> %08X (%.0f deg)", hnd ? "left" : "right", pick, PsYawDeg(ch, pick));
+}
+static void PsButtonsTick(DWORD ctl)
+{
+    if (!g_psTgtBtn) return;
+    static bool was[2] = { false, false };
+    bool fg = false; { DWORD pid = 0; GetWindowThreadProcessId(GetForegroundWindow(), &pid); fg = pid == GetCurrentProcessId(); }
+    bool k[2] = { g_raw[P_DRIGHT] || (fg && (GetAsyncKeyState(VK_OEM_6) & 0x8000)),
+                  g_raw[P_DLEFT]  || (fg && (GetAsyncKeyState(VK_OEM_4) & 0x8000)) };
+    for (int hnd = 0; hnd < 2; ++hnd) { if (k[hnd] && !was[hnd]) PsCycle(ctl, hnd); was[hnd] = k[hnd]; }
+}
+// v1.98: [Beta] PistolSlaughterCamera=1 - the retail Slaughter camera (start 0x4C1A69: 0x403D90(cam, 0) then
+// 0x4C1AB3: 0x403F90(cam, 0) = camera mode +0x23C 10; end 0x4B7069: 0x404280(cam); cam = ctl+0x200).
+// Rig: during the mode = the close, wide retail slaughter view. v1.99b: the "view stays wider afterwards" issue is FIXED (PsCamTick waits for the angle blend). Was: after the end the view stayed wider /
+// farther than before (cam+0x3AC / +0x3B0 FOV blend is not it) - so OFF by default until found.
+static int g_psCam = 0, g_psCamOn = 0; static DWORD g_psCamEndT = 0;
+// v1.99b diag: the camera object's first 0x800 bytes before the mode, compared 3 s after the way back (PsCamTick)
+static float g_psFovBefore = 0;   // v1.99b: Frank's view angle (ch+0x264 -> +0x214) before the mode
+static DWORD g_psCamSnap[0x200]; static DWORD g_psCamSnapCam = 0, g_psCamCmpT = 0;
+static void PsCamCompare(DWORD cam)
+{
+    int n = 0; char b[200];
+    for (int i = 0; i < 0x200 && n < 60; ++i) {
+        DWORD o = g_psCamSnap[i], v = *(volatile DWORD*)(cam + i * 4);
+        if (o == v) continue;
+        float fo = *(float*)&o, fv = *(float*)&v;
+        bool fl = (fabsf(fo) > 1e-4f && fabsf(fo) < 1e5f) || (fabsf(fv) > 1e-4f && fabsf(fv) < 1e5f);
+        snprintf(b, sizeof(b), "camera diff +%03X: %08X -> %08X%s", i * 4, o, v, fl ? "" : "");
+        if (fl) snprintf(b + strlen(b), sizeof(b) - strlen(b), "  (%.4f -> %.4f)", fo, fv);
+        Log("%s", b); ++n;
+    }
+    Log("camera diff: %d dword(s) differ from before the mode", n);
+}
+static void PsCamera(bool on)
+{
+    __try {
+        DWORD ctl = *(volatile DWORD*)0x7CF804; if (!ctl) { g_psCamOn = 0; return; }
+        DWORD cam = *(volatile DWORD*)(ctl + 0x200); if (!cam) return;
+        if (on && g_psCam && !g_psCamOn) {
+            memcpy(g_psCamSnap, (void*)cam, sizeof(g_psCamSnap)); g_psCamSnapCam = cam;
+            {   DWORD chf = ((DWORD (__cdecl*)(DWORD))0x4167C0)(*(volatile DWORD*)(ctl + 0x2C));
+                DWORD vw = chf ? *(volatile DWORD*)(chf + 0x264) : 0;
+                g_psFovBefore = vw ? *(volatile float*)(vw + 0x214) : 0; }
+            ((char (__cdecl*)(DWORD, int))0x403D90)(cam, 0);
+            ((void (__cdecl*)(DWORD, int))0x403F90)(cam, 0);
+            g_psCamOn = 1; Log("pistol slaughter: retail slaughter camera on (mode %d)", *(volatile int*)(cam + 0x23C));
+        } else if (!on && g_psCamOn) {
+            ((void (__cdecl*)(DWORD))0x404280)(cam);
+            g_psCamEndT = GetTickCount();                            // PsCamTick finishes it (0x406370)
+            g_psCamOn = 0; Log("pistol slaughter: retail slaughter camera off (mode %d)", *(volatile int*)(cam + 0x23C));
+        }
+    } __except (1) { g_psCamOn = 0; Log("pistol slaughter: camera - exception"); }
+}
+// The retail end camera 0x404280 only starts the way back and keeps mode 10; the knife mode's timers finish it.
+// Ours: 0.8 s later, still mode 10 and no slaughter -> 0x406370(cam, 0) = normal camera (mode 1), as the game does.
+static void PsCamTick()
+{
+    if (g_psCamCmpT && GetTickCount() - g_psCamCmpT > 3000) {
+        g_psCamCmpT = 0;
+        __try { DWORD ctl = *(volatile DWORD*)0x7CF804; DWORD cam = ctl ? *(volatile DWORD*)(ctl + 0x200) : 0;
+                static int nc = 0; if (cam && cam == g_psCamSnapCam && nc++ < 2) PsCamCompare(cam); } __except (1) {}
+    }
+    if (!g_psCamEndT || GetTickCount() - g_psCamEndT < 300) return;
+    __try {
+        DWORD ctl = *(volatile DWORD*)0x7CF804; if (!ctl || *(volatile BYTE*)(ctl + 0x1F3) || g_psOn) { g_psCamEndT = 0; return; }
+        DWORD cam = *(volatile DWORD*)(ctl + 0x200); if (!cam || *(volatile int*)(cam + 0x23C) != 10) { g_psCamEndT = 0; return; }
+        // v1.99b (the "view stays wider" issue - camera diff on the rig): 0x404280 starts a view-angle blend 90 -> 60
+        // (cam +0x3AC / +0x3B0, progress +0x3A0). Mode 1 (0x406370) stops updating it, so switching at 0.8 s froze it
+        // at ~0.66 = ~70 degrees = wider than before. Wait until the blend is done (max 3 s), then end it at 1.0.
+        float prog = *(volatile float*)(cam + 0x3A0);
+        if (prog < 0.999f && GetTickCount() - g_psCamEndT < 3000) return;
+        g_psCamEndT = 0;
+        if (prog < 0.999f) *(volatile float*)(cam + 0x3A0) = 1.0f;
+        Log("pistol slaughter: camera blend %.2f at the switch back", prog);
+        ((char (__cdecl*)(DWORD, int))0x406370)(cam, 0);
+        // v1.99b (the "view stays wider" issue): with +0x1F3 on, the camera code (0x406370's slaughter branch, reached
+        // from the start call 0x403D90) sets Frank's view angle ch+0x264 -> +0x214 to the slaughter 90 (0x61E7F8).
+        // The knife mode's exit puts it back with 0x403D90(cam, 1) (60 = 0x42700000, zoom state reset) - ours did
+        // not. Same call now (mode is 1 again, which it needs), then the angle from before the mode if still off.
+        ((char (__cdecl*)(DWORD, int))0x403D90)(cam, 1);
+        DWORD chf = ((DWORD (__cdecl*)(DWORD))0x4167C0)(*(volatile DWORD*)(ctl + 0x2C));
+        DWORD vw = chf ? *(volatile DWORD*)(chf + 0x264) : 0;
+        float now = vw ? *(volatile float*)(vw + 0x214) : 0;
+        if (vw && g_psFovBefore > 10.0f && g_psFovBefore < 120.0f && fabsf(now - g_psFovBefore) > 0.01f) *(volatile float*)(vw + 0x214) = g_psFovBefore;
+        Log("pistol slaughter: camera back to normal (mode %d), view angle %.1f (before the mode %.1f, after the reset %.1f)",
+            *(volatile int*)(cam + 0x23C), vw ? *(volatile float*)(vw + 0x214) : 0.0f, g_psFovBefore, now);
+        g_psCamCmpT = GetTickCount();
+    } __except (1) {}
+}
+static void PistolSlaughterTick()
+{
+    PsFadeTick();
+    PsCamTick();                                                      // v1.98                                                     // v1.97
+    if (!g_psVk && !g_psOn) return;
+    static bool was = false;
+    bool k = g_psVk && (GetAsyncKeyState(g_psVk) & 0x8000) != 0;
+    __try {
+        if (k && !was) { if (!g_psOn) g_psFromButton = 0; PsSet(!g_psOn); }
+        was = k;
+        if (!g_psOn) return;
+        DWORD ctl = *(volatile DWORD*)0x7CF804;
+        if (!ctl) {                                                   // level gone: put music volume / recoil back
+            g_psOn = 0; PsRecoil(false); g_psMusH = -1;
+            if (g_psMusVol >= 0) { ((void (__cdecl*)(float))0x53C330)(g_psMusVol); g_psMusVol = -1.0f; }
+            return;
+        }
+        if (g_psSusp) {                                               // v1.96: paused for a quick kill
+            DWORD chs = ((DWORD (__cdecl*)(DWORD))0x4167C0)(*(volatile DWORD*)(ctl + 0x2C));
+            DWORD nw = GetTickCount();
+            if (nw - g_psSuspT > 300 && chs && *(volatile int*)(chs + 0x860) == -1 && PlayerAnimSet() == 15) {   // the kill itself, not PsBusy (which counts the pause)
+                g_psSusp = 0; *(volatile BYTE*)(ctl + 0x1F3) = 1;
+                static int n = 0; if (n++ < 8) Log("pistol slaughter: kill over - mode back on (%u ms)", nw - g_psSuspT);
+            } else if (nw - g_psSuspT > 10000) {
+                g_psSusp = 0; *(volatile BYTE*)(ctl + 0x1F3) = 1;     // so PsSet(false) cleans up as usual
+                Log("pistol slaughter: no dual pistols 10 s after the kill - mode ended"); PsSet(false); return;
+            } else { *(volatile BYTE*)0x70E231 = 1; PsMusic(2); return; }
+        }
+        if (!*(volatile BYTE*)(ctl + 0x1F3)) { Log("pistol slaughter: the game ended the mode"); PsSet(false); return; }
+        if (!g_psFromButton && *(volatile float*)(ctl + 0x168C) < 5.0f) *(volatile float*)(ctl + 0x168C) = 10.0f;
+        // v1.91 (Deck: a quick kill in the mode = a knife Slaughter kill, then "reverts to his double knife pose with no
+        // knifes"): the kill's anims change the anim set for a moment and this check ended the mode half-way. Now the
+        // set must be off dual pistols for 4 s in a row (a real weapon change) before the mode ends.
+        { static DWORD off = 0; DWORD nw = GetTickCount();
+          if (!g_psFromButton || PlayerAnimSet() == 15) off = 0;
+          else if (!off) off = nw;
+          else if (nw - off > 4000) { off = 0; Log("pistol slaughter: weapon changed - mode ended"); PsSet(false); return; } }
+        *(volatile BYTE*)0x70E231 = 1;
+        PsStraightArms(true);                                         // v1.88 (re-applied if a level load reset it)
+        PsMusic(2);                                                   // v1.89
+        { DWORD chb = ((DWORD (__cdecl*)(DWORD))0x4167C0)(*(volatile DWORD*)(ctl + 0x2C));
+          if (!PsBusy(chb)) {                                         // v1.95: not during a kill
+            PsArms(ctl);                                              // v1.79
+            PsBody(ctl);                                              // v1.82
+            PsButtonsTick(ctl);                                       // v1.98
+          }
+          if (g_psFlinchOn && chb) PsFlinchTick(ctl, chb); }          // v1.98
+        PsDiag(ctl);                                                  // v1.82 dev
+        DWORD now = GetTickCount();
+        if ((int)(now - g_psNextPick) >= 0) {
+            g_psNextPick = now + 300;
+            if (!g_psNoPick) PsPick(ctl);                             // v1.82: own picker (was 0x4C6BB0 on empty slots)
+        }
+    } __except (1) { Log("pistol slaughter: exception - switched off"); g_psOn = 0; PsStraightArms(false); PsRecoil(false); }
+}
+static void PieceAgeTick(DWORD now);
+static void GibBloodTick()
+{
+    PieceAgeTick(GetTickCount());                                  // v1.74 / v1.113: every frame (stats + pool room)
+    PistolSlaughterTick();                                         // v1.78 test
+    Reticle2004Tick();                                             // v1.77
+    DeathVarietyTick();                                            // v1.76
+    RagdollRetryTick();                                            // v1.76
+    KillTestTick();                                                // v1.76 dev
+    ChipperTick();                                                 // v1.101
+    if (!g_splatN && !g_bleedN && !g_stumpN) return;
+    DWORD now = GetTickCount();
+    bool paused = false;
+    __try { paused = *(volatile BYTE*)0x736109 != 0; } __except (1) {}
+    if (paused || g_photo) {                                       // nothing moves: wait, do not call it a landing
+        for (int i = 0; i < g_bleedN; ++i) { g_bleed[i].lastMove = now; g_bleed[i].start += 20; }
+        for (int i = 0; i < g_stumpN; ++i) { g_stumpList[i].start += 20; g_stumpList[i].still = now; if (g_stumpList[i].rest) g_stumpList[i].next = now + 300; }
+        for (int i = 0; i < g_splatN; ++i) if ((int)(g_splat[i].due - now) < 0) g_splat[i].due = now + 15;
+        return;
+    }
+    StumpBleedTick(now);                                           // v1.70
+    for (int i = 0; i < g_splatN; ) {                              // head pop splatter: a spot as soon as a maker is free
+        if ((int)(now - g_splat[i].due) >= 0 && DropMakersFree() > 3) {
+            FreeDrops(g_splat[i].p, 3, 12);
+            g_splat[i] = g_splat[--g_splatN]; continue;
+        }
+        if ((int)(now - g_splat[i].due) > 3000) { g_splat[i] = g_splat[--g_splatN]; continue; }   // never got a maker
+        ++i;
+    }
+    for (int i = 0; i < g_bleedN; ) {
+        BleedPiece& b = g_bleed[i];
+        bool drop = now - b.start > 9000;
+        __try {
+            if (((DWORD (__cdecl*)(DWORD))0x4A8D20)(b.handle) != b.obj) drop = true;     // the piece is gone
+            if (!drop) {
+                float p[3]; for (int k = 0; k < 3; ++k) p[k] = *(volatile float*)(b.obj + 0x1C + 4 * k);
+                float dx = p[0] - b.last[0], dy = p[1] - b.last[1], dz = p[2] - b.last[2];
+                if (dx * dx + dy * dy + dz * dz > 0.0004f) {              // moved more than 2 cm since the last check
+                    b.moved = true; b.lastMove = now; for (int k = 0; k < 3; ++k) b.last[k] = p[k];
+                    if ((int)(now - b.nextDrip) >= 0 && b.drips < 8 && DropMakersFree() > 3) { FreeDrops(p, 1, 10); b.nextDrip = now + 150; ++b.drips; }   // v1.73: 150 ms, max 8
+                } else if (b.moved && !b.landed && now - b.lastMove > 300) {   // at rest: the landing splat
+                    if (DropMakersFree() > 3) {
+                        FreeDrops(p, 4, 12); b.landed = true;
+                        if (g_landLogs++ < 12) Log("gore: gib piece landed at %.2f %.2f %.2f after %u ms - splat", p[0], p[1], p[2], now - b.start);
+                        drop = true;
+                    }
+                }
+            }
+        } __except (1) { drop = true; }
+        if (drop) { g_bleed[i] = g_bleed[--g_bleedN]; continue; }
+        ++i;
+    }
+}
+// ---- v1.68 (user, Deck screens Nov 24: "the gib pieces were floating above the ground"). RETAIL: a spawned piece
+// (0x4AE090 -> object create 0x4ADAA0 -> physics setup 0x4B5E30) gets a BOX body with the model's box sides, but
+// every side under 0.30 m is forced UP to 0.30 m ([0x5F56B8]; a ball shape: radius at least 0.15 m, [0x5F532C]) - a
+// limit for props. A 7 - 12 cm gib piece sits inside a 30 cm box and rests ~15 cm above the floor (PC test: 10 - 13 cm
+// above it, whatever the model's own radius). The 9 compares in 0x4B5E30 (0x4B625A ... 0x4B64B4) are pointed at our
+// own two floats; while a GIB piece spawns (Hook_GibPiece) they are 0.02 m, else the game's 0.30 / 0.15.
+// Always on (user: a quality fix, no switch needed).
+// ---- v1.101 WOOD CHIPPER (user: pieces "clip through the side of the chipper opening instead of flying outward";
+// blood on the blades). zoo1: the chipper is an entity (type 13, entity.tbl "Wood_Chipper", wood_chipper.vcm) with
+// bones wcpr-root / body / wheels / gear1 / gear2 (the blades, model 0, 0.85, 0.68 and 0, 0.61, 0.83); its front
+// (the feed opening) = model +z (rig: rows (0 0 1) (0 1 0) (-1 0 0) -> world -x, toward the player spot).
+// The chipper death's gib triggers (Gore Patch, male_wdchp_die.rfa 134 - 203) spawn the pieces on his limbs inside
+// the machine. Extended ([Gore] EnvKillBlood=1): each piece starts in the mouth of the opening and is thrown out
+// (velocity set a few frames after the game's own), a blood spray + drops burst from the opening, and blood decals
+// are painted on the blades and around the opening (body decal paint 0x52F820 on the chipper mesh, bind pose).
+// Rig: [Developer] ChipperTestKey paints + sprays on the nearest chipper.
+extern int g_envKillBlood;
+static DWORD FindChipper(const float* at, float maxD)
+{
+#ifdef EC_RELEASE
+    return 0;   // release 0.4.0 (user Dec 11: "leave out the woodchipper for now"): no chipper blood / pieces / splatter move
+#endif
+    static DWORD cached = 0;
+    __try {
+        if (cached && *(volatile int*)(cached + 0x10) == 13) {
+            float dx = *(volatile float*)(cached + 0x1C) - at[0], dz = *(volatile float*)(cached + 0x24) - at[2];
+            if (dx * dx + dz * dz < maxD * maxD) return cached;
+        }
+        for (int i = 0; i < 0x800; ++i) {
+            DWORD o = *(volatile DWORD*)(0x76DAE8 + i * 4); if (!o || *(volatile int*)(o + 0x10) != 13) continue;
+            float dx = *(volatile float*)(o + 0x1C) - at[0], dz = *(volatile float*)(o + 0x24) - at[2];
+            if (dx * dx + dz * dz > maxD * maxD) continue;
+            DWORD mesh = *(volatile DWORD*)(o + 0x94), skel = mesh ? *(volatile DWORD*)(mesh + 0x474) : 0;
+            DWORD recs = skel ? *(volatile DWORD*)(skel + 0x50) : 0;
+            if (recs && !strcmp((const char*)(recs + 0x88 * 3 + 0x6C), "wcpr-gear1")) { cached = o; return o; }
+        }
+    } __except (1) {}
+    return 0;
+}
+static void ChipperToWorld(DWORD c, const float* l, float* w)
+{
+    const volatile float* R = (const volatile float*)(c + 0x28);
+    for (int k = 0; k < 3; ++k) w[k] = l[0] * R[k] + l[1] * R[3 + k] + l[2] * R[6 + k] + *(volatile float*)(c + 0x1C + 4 * k);
+}
+static void ChipperDirToWorld(DWORD c, const float* l, float* w)
+{
+    const volatile float* R = (const volatile float*)(c + 0x28);
+    for (int k = 0; k < 3; ++k) w[k] = l[0] * R[k] + l[1] * R[3 + k] + l[2] * R[6 + k];
+}
+static int g_chipPainted = 0;
+// v1.109 (Deck 1.108: "still some [blood] outside of the walls"): wood_chipper.rxc shows WHY - the hopper funnel is
+// ONE sheet with two face layers on the same vertices (normals inward, e.g. left wall (0.968 0 0.252), and outward),
+// and 0x52F820 paints every triangle in its box, so each wall mark also lands on the OUTER layer. While the chipper
+// is painted, the clipped polygons that 0x52ED90 leaves (vertices 44 bytes at 0xC7B210, position at +0 = mesh space;
+// polygons 12 bytes at 0xC80A10: +0 vertex count, +8 vertex pointer; counts [0xC93628] / [0xC93624], both 0 before
+// the call) are filtered: only faces turned toward the projection (normal . dir < -0.08) stay. The face normal is
+// taken from the first 3 vertices (logged the first times).
+static bool g_dfOn = false; static float g_dfDir[3] = { 0, 0, -1 }; static DWORD g_dfTarget = 0, g_dfRet = 0;
+static int g_dfLog = 0, g_dfKept = 0, g_dfDropped = 0;
+static void __cdecl DecalFacingFilter()
+{
+    if (!g_dfOn) return;
+    __try {
+        int np = *(volatile int*)0xC93624, nv = *(volatile int*)0xC93628;
+        if (np <= 0 || nv <= 0 || np > 0x150 || nv > 0x2000) return;
+        BYTE* vb = (BYTE*)0xC7B210; BYTE* pb = (BYTE*)0xC80A10;
+        static BYTE tmp[0x2000 * 0x2C];
+        int outP = 0, outV = 0;
+        for (int i = 0; i < np; ++i) {
+            BYTE* e = pb + i * 12; int cnt = *(int*)e; BYTE* v = *(BYTE**)(e + 8);
+            if (cnt < 3 || v < vb || v + cnt * 0x2C > vb + nv * 0x2C) { continue; }
+            float* a = (float*)v; float* b = (float*)(v + 0x2C); float* c = (float*)(v + 0x58);
+            float u[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] }, w[3] = { c[0] - a[0], c[1] - a[1], c[2] - a[2] };
+            float n[3] = { u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0] };
+            float l = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]); if (l < 1e-9f) continue;
+            for (int k = 0; k < 3; ++k) n[k] /= l;
+            // the mesh vertex has no normal (+0xC is a constant 1 0 0); the corner order gives the front side
+            // (Direct3D: clockwise = front, so (b - a) x (c - a) points out of the front face)
+            float dot = n[0] * g_dfDir[0] + n[1] * g_dfDir[1] + n[2] * g_dfDir[2];
+            if (g_dfLog < 12) { ++g_dfLog; Log("wood chipper paint: polygon %d/%d (%d verts) front n %.2f %.2f %.2f -> %s",
+                i, np, cnt, n[0], n[1], n[2], dot < -0.08f ? "kept" : "dropped (faces away = outer layer)"); }
+            if (dot >= -0.08f) { ++g_dfDropped; continue; }
+            ++g_dfKept;
+            memcpy(tmp + outV * 0x2C, v, cnt * 0x2C);
+            BYTE* oe = pb + outP * 12;
+            if (oe != e) memmove(oe, e, 12);
+            *(BYTE**)(oe + 8) = vb + outV * 0x2C;
+            outV += cnt; ++outP;
+        }
+        memcpy(vb, tmp, outV * 0x2C);
+        *(volatile int*)0xC93624 = outP; *(volatile int*)0xC93628 = outV;
+    } __except (1) {}
+}
+static __declspec(naked) void Stub_DecalClip()
+{
+    __asm {
+        pop  eax
+        mov  g_dfRet, eax
+        call dword ptr [g_dfTarget]
+        pushad
+        call DecalFacingFilter
+        popad
+        jmp  dword ptr [g_dfRet]
+    }
+}
+static void PsCall(DWORD at, void* fn);
+static bool DecalFacingInstall()
+{
+    static int st = 0; if (st) return st > 0;
+    BYTE* p = (BYTE*)0x52F86C;
+    if (p[0] != 0xE8) { st = -1; Log("wood chipper: decal clip call 0x52F86C not as expected - outside blood filter off"); return false; }
+    g_dfTarget = 0x52F871 + *(int*)(p + 1);
+    PsCall(0x52F86C, (void*)Stub_DecalClip); st = 1;
+    Log("wood chipper: outside-blood filter installed (decal clip -> %08X)", g_dfTarget);
+    return true;
+}
+// v1.103 (user, Deck 1.101 inside shot: "the blood looks good the way it's sprayed along the walls ... all 4 walls
+// would be great", but not on the outside). 0x52F820 has NO facing test: it takes every triangle inside a box of
+// +-size around the point (u, v across, and +-size along dir with flag 1) - so a mark reaching through a wall also
+// paints the outside. The hopper (from wood_chipper.rxc vertices, model space) is a funnel:
+//   back at z 1.036: x -0.353 .. 0.299, y 0.466 .. 1.035     front inner lip at z 1.669: x -0.500 .. 0.440, y 0.602 .. 1.328
+//   outer casing x -0.547 / 0.493, top 1.367 (>= 15 cm outside the side / top walls for z <= 1.5).
+// Each wall mark is aimed straight into its wall with the box ending 1.5 cm past the inner surface, centres kept at
+// z 1.12 .. 1.36 so the box never reaches the front frame (z 1.566). Plus the blades (aimed into the machine).
+static void HopperWall(int wall, float t, float along, float* pos, float* dir)
+{
+    const float z0 = 1.036f, z1 = 1.669f;
+    float z = z0 + t * (z1 - z0);
+    float xL = -0.353f + t * (-0.500f + 0.353f), xR = 0.299f + t * (0.440f - 0.299f);
+    float yB = 0.466f + t * (0.602f - 0.466f), yT = 1.035f + t * (1.328f - 1.035f);
+    float d[3];
+    switch (wall) {
+    case 0:  pos[0] = xL; pos[1] = yB + along * (yT - yB); d[0] = -1; d[1] = 0; d[2] = -0.232f; break;   // left
+    case 1:  pos[0] = xR; pos[1] = yB + along * (yT - yB); d[0] = 1;  d[1] = 0; d[2] = -0.223f; break;   // right
+    case 2:  pos[1] = yT; pos[0] = xL + along * (xR - xL); d[0] = 0;  d[1] = 1; d[2] = -0.463f; break;   // top
+    default: pos[1] = yB; pos[0] = xL + along * (xR - xL); d[0] = 0;  d[1] = -1; d[2] = 0.215f; break;   // bottom
+    }
+    pos[2] = z;
+    float l = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    for (int k = 0; k < 3; ++k) dir[k] = d[k] / l;
+}
+static void ChipperPaint(DWORD c, int amount)            // amount = marks this time
+{
+    // v1.109 (Deck 1.108: "still could use more blood overall and on the blades"): with the outer layer filtered out
+    // (DecalFacingFilter) the marks can be bigger and reach the whole funnel. Half the marks are blades (0.17, both
+    // rows), half are wall streaks anywhere on the 4 funnel walls (z 1.08 .. 1.58, aimed into the machine so the blood
+    // stretches along the wall). The straight chute behind the blades (walls parallel to z) is dropped by the filter.
+    DWORD mesh = 0; __try { mesh = *(volatile DWORD*)(c + 0x94); } __except (1) {}
+    if (!mesh || !DecalRoom(0.9f, amount + 4)) return;
+    if (!DecalFacingInstall()) return;                       // never paint the outside
+    static int wallTurn = 0, bladeTurn = 0;
+    int n = 0;
+    g_dfOn = true; g_dfDir[0] = 0; g_dfDir[1] = 0; g_dfDir[2] = -1;
+    for (int i = 0; i < amount; ++i) {
+        float x, y, z, sz;
+        int tex;
+        if (((g_chipPainted + i) & 1) == 0) {                                       // blades
+            bool upper = (bladeTurn++ & 1) == 0;
+            x = Jit(0.14f); y = upper ? 0.82f + Jit(0.04f) : 0.64f + Jit(0.04f); z = upper ? 0.74f : 0.88f; sz = 0.17f;
+            tex = (bladeTurn & 2) ? TX_DENSE : TX_SPLASH;
+        } else {                                                                     // funnel walls
+            const float zc = 1.08f + (rand() % 1000) / 1000.0f * 0.50f, t = (zc - 1.036f) / (1.669f - 1.036f);
+            float xL = -0.353f + t * (-0.500f + 0.353f), xR = 0.299f + t * (0.440f - 0.299f);
+            float yB = 0.466f + t * (0.602f - 0.466f), yT = 1.035f + t * (1.328f - 1.035f);
+            float u = (rand() % 1000) / 1000.0f;
+            switch (wallTurn++ % 4) {
+            case 0:  x = xL + 0.05f; y = yB + 0.06f + u * (yT - yB - 0.12f); break;               // left
+            case 1:  x = xR - 0.05f; y = yB + 0.06f + u * (yT - yB - 0.12f); break;               // right
+            case 2:  y = yT - 0.05f; x = xL + 0.06f + u * (xR - xL - 0.12f); break;               // ceiling
+            default: y = yB + 0.05f; x = xL + 0.06f + u * (xR - xL - 0.12f); break;               // floor
+            }
+            z = zc; sz = 0.15f;
+            tex = (rand() % 3) ? TX_STREAK : TX_SPLASH;
+        }
+        n += PaintLocal(SpatTex(tex), mesh, x, y, z, 0, 0, -1, sz, 1);
+    }
+    g_dfOn = false;
+    g_chipPainted += amount;
+    static int nl = 0; if (nl++ < 12) Log("wood chipper: %d of %d blood marks painted (blades + funnel walls, %d so far; faces kept %d, outer faces dropped %d)", n, amount, g_chipPainted, g_dfKept, g_dfDropped);
+}
+static void ChipperSpray(DWORD c)
+{
+    __try {
+        float mouth[3] = { 0, 0.80f, 1.30f }, w[3]; ChipperToWorld(c, mouth, w);   // v1.102: at the opening
+        if (g_spurtId == -2) { g_spurtId = *(volatile int*)0x6B6A04; if (g_spurtId <= 0) g_spurtId = ((int (__cdecl*)(const char*))0x40E440)("blood_spray"); }
+        if (g_spurtId > 0) ((int (__cdecl*)(int, DWORD, DWORD, DWORD, DWORD, DWORD, int, DWORD))0x40E5C0)(g_spurtId, *(volatile DWORD*)(c + 0x98), (DWORD)w, c + 0x28, 0, 0xFFFFFFFF, -1, 0xFFFFFFFF);
+        // v1.109 (Deck 1.108: "more blood overall"): a second spray a little higher / to the side
+        float m2[3] = { Jit(0.15f), 0.95f, 1.45f }, w2[3]; ChipperToWorld(c, m2, w2);
+        if (g_spurtId > 0) ((int (__cdecl*)(int, DWORD, DWORD, DWORD, DWORD, DWORD, int, DWORD))0x40E5C0)(g_spurtId, *(volatile DWORD*)(c + 0x98), (DWORD)w2, c + 0x28, 0, 0xFFFFFFFF, -1, 0xFFFFFFFF);
+        float f[3] = { Jit(0.25f), 0.30f, 1.95f + Jit(0.15f) }, fw[3]; ChipperToWorld(c, f, fw);   // v1.105: low, just in front of the frame (z 1.68) - the ground blood under the opening
+        if (DropMakersFree() > 3) FreeDrops(fw, 8, 16);       // v1.109: 6, 12 -> 8, 16
+    } __except (1) {}
+}
+struct ChipLaunch { DWORD obj; int frames; float v[3]; DWORD t0; float gy; };   // v1.109: t0 / gy = gravity flight
+static ChipLaunch g_chipL[12]; static int g_chipLN = 0;
+static DWORD g_lastGibArgs[21]; static bool g_haveGibArgs = false;   // v1.107 rig
+static void ChipperMouthPos(DWORD c, float* w); static bool ChipperPiece(DWORD piece, DWORD c); static void GibPhysSmall(bool on);
+// ---- v1.113 rig diagnostic (user, Nov 27: zoo1 "gib pieces had disappeared by the time I went back to the start and
+// eventually bodies did too"; Deck log: 28 of 37 pieces gone before their 60 s, corpses never more than 2):
+// [Developer] DestroyLog=1 hooks the object delete 0x4A9230 (sets obj +0x84 |= 2) and logs caller / type / distance /
+// room, first time per (caller, type) and every corpse / piece type afterwards (capped).
+static void PatchJmpOrCall(DWORD at, BYTE op, void* to, int total);
+static void PatchByte(DWORD at, BYTE expect, BYTE val, const char* what);
+// v1.168: how many dead bodies stay drawn. The game fades the OLDEST body whenever more than 10 are drawn at once
+// (0x412980 every frame: 0x4129D1 cmp edi,10 / pop ebx / 0x4129D5 jle). Game = 10, 20 / 30 = that number (imm8 at
+// 0x4129D3), All = jle -> jmp (never; was v1.114 BodiesStay=1). The 64-body pool limit (0x41409A) is unchanged.
+static int g_bodiesKept = 3;
+static const int kBodiesKept[4] = { 10, 20, 30, 0 };
+static void BodiesApply()
+{
+    static int state = 0, applied = -1;                    // state 1 = bytes as expected
+    volatile BYTE* b = (volatile BYTE*)0x4129D1;
+    if (state == 0) {
+        state = (b[0] == 0x83 && b[1] == 0xFF && b[3] == 0x5B && (b[4] == 0x7E || b[4] == 0xEB) && b[5] == 0x39) ? 1 : 2;
+        if (state == 2) Log("limits: bodies kept - 0x4129D1 not as expected, left alone");
+    }
+    int k = (g_bodiesKept >= 0 && g_bodiesKept <= 3) ? g_bodiesKept : 3;
+    if (state != 1 || k == applied) return;
+    BYTE imm = k == 3 ? 10 : (BYTE)kBodiesKept[k], jcc = k == 3 ? 0xEB : 0x7E;
+    DWORD old;
+    if (VirtualProtect((LPVOID)0x4129D1, 6, PAGE_EXECUTE_READWRITE, &old)) {
+        b[2] = imm; b[4] = jcc;
+        VirtualProtect((LPVOID)0x4129D1, 6, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), (LPCVOID)0x4129D1, 6);
+        applied = k;
+        if (k == 3) Log("limits: bodies kept = all (no fade of the oldest body; 64-body pool limit unchanged)");
+        else Log("limits: bodies kept = %d (the oldest fades once more than %d are on screen%s)", imm, imm, k == 0 ? ", the game's own" : "");
+    }
+}
+static DWORD g_destroyTarget = 0x4A9235; static int g_destroyLogN = 0;
+static int g_destroyAll = 0, g_bodyLogN = 0;              // v1.113: DestroyLog = everything; bodies (type 6) always
+static DWORD g_bodyMarked[64]; static int g_bodyMarkedN = 0;
+struct DestroySeen { DWORD caller; int type; int n; };
+static DestroySeen g_dSeen[64]; static int g_dSeenN = 0;
+static void __cdecl DestroyRec(DWORD caller, DWORD obj)
+{
+    __try {
+        if (!obj) return;
+        int type = *(volatile int*)(obj + 0x10);
+        float p[3]; for (int k = 0; k < 3; ++k) p[k] = *(volatile float*)(obj + 0x1C + 4 * k);
+        DWORD pl = *(volatile DWORD*)0x6B70FC; float d = -1; DWORD proom = 0;
+        if (pl) { float dx = *(volatile float*)(pl + 0x1C) - p[0], dy = *(volatile float*)(pl + 0x20) - p[1], dz = *(volatile float*)(pl + 0x24) - p[2];
+                  d = sqrtf(dx * dx + dy * dy + dz * dz); proom = *(volatile DWORD*)(pl + 0x98); }
+        if (type == 6) {                                        // a body: always logged (user: "eventually bodies did too")
+            g_bodyMarked[g_bodyMarkedN++ & 63] = obj;
+            if (g_bodyLogN++ < 40) Log("body removed by the game: corpse %08X from %08X at %.1f %.1f %.1f, %.1f m from Frank, %s room, flags84 %08X",
+                obj, caller, p[0], p[1], p[2], d, *(volatile DWORD*)(obj + 0x98) == proom ? "same" : "another", *(volatile DWORD*)(obj + 0x84));
+        }
+        if (!g_destroyAll) return;
+        int k = 0; for (; k < g_dSeenN; ++k) if (g_dSeen[k].caller == caller && g_dSeen[k].type == type) break;
+        bool fresh = k == g_dSeenN; if (fresh && g_dSeenN < 64) { g_dSeen[g_dSeenN].caller = caller; g_dSeen[g_dSeenN].type = type; g_dSeen[g_dSeenN].n = 0; ++g_dSeenN; }
+        int n = k < 64 ? ++g_dSeen[k].n : 0;
+        if (g_destroyLogN < 400 && (fresh || n <= 20)) {
+            ++g_destroyLogN;
+            Log("destroy: obj %08X type %d from %08X (#%d of this kind) at %.1f %.1f %.1f, %.1f m from Frank, room %08X (Frank's %08X), flags84 %08X",
+                obj, type, caller, n, p[0], p[1], p[2], d, *(volatile DWORD*)(obj + 0x98), proom, *(volatile DWORD*)(obj + 0x84));
+        }
+    } __except (1) {}
+}
+static __declspec(naked) void Hook_Destroy()
+{
+    __asm {
+        pushad
+        push dword ptr [esp + 0x24]
+        push dword ptr [esp + 0x24]
+        call DestroyRec
+        add  esp, 8
+        popad
+        push esi
+        mov  esi, dword ptr [esp + 8]
+        jmp  dword ptr [g_destroyTarget]
+    }
+}
+// bodies freed by the game's type switch 0x4AB610 (type 6 -> 0x411D70 at 0x4AB631) without a 0x4A9230 request
+static DWORD g_corpseFreeTarget = 0x411D70;
+static void __cdecl CorpseFreeRec(DWORD obj, DWORD via)
+{
+    for (int i = 0; i < 64; ++i) if (g_bodyMarked[i] == obj) return;
+    // v1.114: who called the free (0x4AB610's return address): 0x4140B2 = the 64-body limit (oldest body makes room),
+    // 0x4AD0E2 = the per-frame delete loop (explosion / env-kill delete flag), 0x4ACB5A / 0x4ACABC / 0x4AB982 = level unload
+    const char* why = via == 0x4140B2 ? "64-body limit" : via == 0x4AD0E2 ? "delete flag (explosion / interrogation)" :
+                      (via == 0x4ACB5A || via == 0x4ACABC || via == 0x4AB982) ? "level unload / reload" : "?";
+    __try { if (g_bodyLogN++ < 40) Log("body removed by the game: corpse %08X freed directly (no delete request) via %08X = %s, %d bodies, at %.1f %.1f %.1f",
+        obj, via, why, *(volatile int*)0x6B6A14, *(volatile float*)(obj + 0x1C), *(volatile float*)(obj + 0x20), *(volatile float*)(obj + 0x24)); } __except (1) {}
+}
+static __declspec(naked) void Stub_CorpseFree()
+{
+    __asm {
+        pushad
+        push dword ptr [esp + 0x2C]                      // v1.114: return address of 0x4AB610's caller
+        push dword ptr [esp + 0x28]                      // the body (0x24 + the push above)
+        call CorpseFreeRec
+        add  esp, 8
+        popad
+        jmp  dword ptr [g_corpseFreeTarget]
+    }
+}
+static void DestroyLogInstall()
+{
+    static bool done = false; if (done) return; done = true;
+    char ini[MAX_PATH]; snprintf(ini, sizeof(ini), "%s\\ExtendedCut.ini", g_dir);
+    g_destroyAll = GetPrivateProfileIntA("Developer", "DestroyLog", 0, ini) ? 1 : 0;
+    if (memcmp((void*)0x4A9230, "\x56\x8B\x74\x24\x08", 5)) { Log("destroy log: 0x4A9230 not as expected"); return; }
+    PatchJmpOrCall(0x4A9230, 0xE9, (void*)Hook_Destroy, 5);
+    BYTE* c = (BYTE*)0x4AB631;
+    if (c[0] == 0xE8 && 0x4AB636 + *(int*)(c + 1) == 0x411D70) PatchJmpOrCall(0x4AB631, 0xE8, (void*)Stub_CorpseFree, 5);
+    Log("destroy log: %s (object deletes 0x4A9230; bodies always logged, max 40 lines)", g_destroyAll ? "everything" : "bodies only");
+    // v1.114: [Gore] BodiesStay=1 - the game fades the OLDEST body of the level (5 s fade) whenever more than 10 bodies are
+    // drawn at once (0x412980 every frame, any game mode: 0x4129D1 cmp edi,10 / 0x4129D5 jle). That is the zoo1 "bodies
+    // disappeared". jle -> jmp: never. The 64-body pool limit (0x41409A, oldest body makes room) stays as it is.
+    // v1.168: [Gore] BodiesKept 0 Game (10) / 1 20 / 2 30 / 3 All - menu HUD & Display -> Performance. Old BodiesStay read.
+    int kept = GetPrivateProfileIntA("Gore", "BodiesKept", -1, ini);
+    if (kept < 0 || kept > 3) kept = GetPrivateProfileIntA("Gore", "BodiesStay", 1, ini) ? 3 : 0;
+    g_bodiesKept = kept;
+    BodiesApply();
+}
+static void ChipperTick()
+{
+    for (int i = 0; i < g_chipLN; ) {
+        ChipLaunch& L = g_chipL[i];
+        __try {
+            DWORD phys = *(volatile DWORD*)(L.obj + 0x234);
+            // v1.109 (Deck 1.108: "the gibs ... float quite a bit" - in the air 1.4 - 3.5 s; the game's gib physics is
+            // slow, even head-height pieces take 1 - 2 s): the piece flies on OUR ballistic path - v0 + 9.8 m/s2 down -
+            // until it is near the ground (chipper base + 0.25 m) or after 1.6 s, then the game's physics takes over.
+            float t = (GetTickCount() - L.t0) / 1000.0f, py = *(volatile float*)(L.obj + 0x20);
+            if (t > 1.6f || (t > 0.12f && py < L.gy + 0.25f)) L.frames = 0;
+            else if (phys) { static float v[3]; v[0] = L.v[0]; v[1] = L.v[1] - 9.8f * t; v[2] = L.v[2];
+                        ((void (__fastcall*)(DWORD, DWORD, float*))0x53FFA0)(phys, 0, v);
+                        // v1.105 (Deck 1.104: pieces landed back by / on the chipper): the head chunks set BOTH
+                        v[0] = L.v[0]; v[1] = L.v[1] - 9.8f * t; v[2] = L.v[2];
+                        ((void (__fastcall*)(DWORD, DWORD, float*))0x53FE40)(phys, 0, v); }
+        } __except (1) { L.frames = 0; }
+        if (L.frames <= 0) {
+            static int fl = 0; if (fl++ < 12) Log("wood chipper: piece %08X flight done after %u ms", L.obj, GetTickCount() - L.t0);
+            g_chipL[i] = g_chipL[--g_chipLN]; continue; }
+        ++i;
+    }
+    static int vk = -1;
+    if (vk < 0) { char ini[MAX_PATH], kn[32]; snprintf(ini, MAX_PATH, "%s\\ExtendedCut.ini", g_dir);
+                  GetPrivateProfileStringA("Developer", "ChipperTestKey", "", kn, sizeof(kn), ini);
+                  for (char* q = kn; *q; ++q) if (*q == ';' || *q == ' ') { *q = 0; break; }
+                  Target t = ParseTarget(kn); vk = kn[0] && t.kind == T_KEY ? t.value : 0; }
+    static bool was = false;
+    bool k = vk && (GetAsyncKeyState(vk) & 0x8000);
+    if (k && !was) {
+        __try { DWORD pl = *(volatile DWORD*)0x6B70FC; float pp[3] = { 0, 0, 0 };
+            if (pl) for (int q = 0; q < 3; ++q) pp[q] = *(volatile float*)(pl + 0x1C + 4 * q);
+            DWORD c = pl ? FindChipper(pp, 8.0f) : 0;
+            if (c) { ChipperPaint(c, 6); ChipperSpray(c); Log("wood chipper: test key - painted + spray (chipper %08X)", c);
+                if (g_haveGibArgs) {                       // v1.107 rig: a copy of the last gib piece, spawned at the opening
+                    DWORD a[21]; memcpy(a, g_lastGibArgs, sizeof(a)); float w[3]; ChipperMouthPos(c, w);
+                    a[1] = *(DWORD*)&w[0]; a[2] = *(DWORD*)&w[1]; a[3] = *(DWORD*)&w[2];
+                    GibPhysSmall(false);
+                    DWORD r = ((GibSpawn_t)0x4AE090)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], a[18], a[19], a[20]);
+                    if (r) { ChipperPiece(r, c); BleedTrack(r); }
+                    Log("wood chipper: test key - test piece %08X", r);
+                } }
+            else Log("wood chipper: test key - no chipper within 8 m"); } __except (1) {}
+    }
+    was = k;
+}
+// v1.107: the spawn point for a chipper's gib piece - just outside the opening (frame z 1.566 .. 1.677)
+static void ChipperMouthPos(DWORD c, float* w)
+{
+    float mouth[3] = { Jit(0.12f), 0.85f + Jit(0.08f), 1.50f }; ChipperToWorld(c, mouth, w);
+}
+// a gib piece just spawned at a chipper's opening: queue the throw, paint, spray
+static bool ChipperPiece(DWORD piece, DWORD c)
+{
+    if (!piece || !c) return false;
+    __try {
+        // v1.109: less up (1.8 -> 1.1), a bit more out - with real gravity they land 1.5 - 2.5 m out in about 0.6 s
+        float lv[3] = { Jit(0.4f), 1.1f + Jit(0.4f), 3.4f + Jit(0.8f) }, wv[3]; ChipperDirToWorld(c, lv, wv);   // out, up, little side
+        if (g_chipLN < 12) { ChipLaunch& L = g_chipL[g_chipLN++]; L.obj = piece; L.frames = 1; L.v[0] = wv[0]; L.v[1] = wv[1]; L.v[2] = wv[2];
+                             L.t0 = GetTickCount(); L.gy = *(volatile float*)(c + 0x20); }
+        ChipperPaint(c, 6); ChipperSpray(c);                 // v1.109: 4 -> 6 marks per piece
+        static int nl = 0; if (nl++ < 12) Log("wood chipper: piece %08X spawned at the opening (%.2f %.2f %.2f), thrown %.1f %.1f %.1f", piece,
+            *(volatile float*)(piece + 0x1C), *(volatile float*)(piece + 0x20), *(volatile float*)(piece + 0x24), wv[0], wv[1], wv[2]);
+        return true;
+    } __except (1) { return false; }
+}
+static float g_physBoxMin = 0.30f, g_physBallMin = 0.15f;
+static int g_envGibBox = 1;   // v1.99c: [Gore] EnvKillGibBox
+static void GibPhysSmall(bool on)
+{
+    g_physBoxMin = on ? 0.02f : 0.30f;
+    g_physBallMin = on ? 0.02f : 0.15f;
+}
+static void PieceAgeTrack(DWORD obj);   // v1.74 (limit monitor)
+static int g_gibStay = 1;               // v1.113: [Gore] GibPiecesStay
+static DWORD __cdecl Hook_GibPiece(DWORD model, DWORD px, DWORD py, DWORD pz, DWORD f0, DWORD f1, DWORD f2, DWORD f3, DWORD f4,
+                                   DWORD f5, DWORD f6, DWORD f7, DWORD f8, DWORD flags, DWORD k2000, DWORD kc, DWORD ten,
+                                   DWORD life, DWORD zero, DWORD minus1, DWORD trail)
+{
+    GibSpawn_t spawn = (GibSpawn_t)0x4AE090;
+    // v1.99c (user: wood chipper gib pieces "clip through the side of the chipper opening instead of flying outward"):
+    // the chipper death's gib triggers (env_kills.tbl, male_wdchp_die.rfa frames 134 - 203) spawn the pieces on his
+    // limbs INSIDE the machine; with the v1.68 real-size box (a few cm) they slip through its thin walls. During an
+    // environment kill / interrogation the pieces keep the game's 30 cm box. [Gore] EnvKillGibBox=1 (0 = real size).
+    bool envBox = false;
+    __try { envBox = g_envGibBox && (*(volatile DWORD*)0x7D112C || *(volatile DWORD*)kCurrentInterrogation); } __except (1) {}
+    // v1.107 (Deck 1.105: pieces still end up on the side): moving the piece object after the spawn did not move its
+    // PHYSICS BODY (created inside 0x4AE090 at the given position) - it still started on his limbs inside the hopper.
+    // At a wood chipper the spawn position itself is now the opening.
+    {   // v1.107 rig: the last real gib spawn's arguments (ChipperTestKey throws a copy out of the opening)
+        DWORD a[21] = { model, px, py, pz, f0, f1, f2, f3, f4, f5, f6, f7, f8, flags, k2000, kc, ten, life, zero, minus1, trail };
+        memcpy(g_lastGibArgs, a, sizeof(a)); g_haveGibArgs = true;
+    }
+    DWORD chip = 0;
+    if (envBox && g_envKillBlood) {
+        float pp[3] = { *(float*)&px, *(float*)&py, *(float*)&pz };
+        chip = FindChipper(pp, 3.0f);
+        if (chip) { float w[3]; ChipperMouthPos(chip, w); px = *(DWORD*)&w[0]; py = *(DWORD*)&w[1]; pz = *(DWORD*)&w[2]; }
+    }
+    // v1.113 (user, zoo1: "gib pieces had disappeared by the time I went back to the start"): the game deletes a piece
+    // once its lifetime is over AND it is out of view (0x4ADEE0: expiry +0x240 = now + life, then 0x512B40 = sphere
+    // outside the view planes -> 0x4A9230). life 0.0 (= [0x616704]) makes the spawn set the expiry to FLT_MAX (never).
+    // [Gore] GibPiecesStay=1: pieces stay for the whole level; PieceAgeTick makes room (oldest unseen piece) when the
+    // physics pool gets full.
+    if (g_gibStay) life = 0;
+    GibPhysSmall(!envBox);                                        // v1.68: the piece's real size for its physics box
+    DWORD r = spawn(model, px, py, pz, f0, f1, f2, f3, f4, f5, f6, f7, f8, flags, k2000, kc, ten, life, zero, minus1, trail);
+    GibPhysSmall(false);
+    PieceAgeTrack(r);                                             // v1.74
+    BleedTrack(r);                                                // v1.66
+    if (chip && r) ChipperPiece(r, chip);                         // v1.101 / v1.107: throw + blood
+    __try {   // v1.99c diag: pieces made during an environment / prop kill (wood chipper: "clip through the side")
+        static int nl = 0;
+        if ((*(volatile DWORD*)0x7D112C || *(volatile DWORD*)kCurrentInterrogation) && nl < 40) { ++nl;
+            Log("gib piece (env kill %08X / interrogation %08X): model %08X at %.2f %.2f %.2f, piece %08X, %s box", *(volatile DWORD*)0x7D112C,
+                *(volatile DWORD*)kCurrentInterrogation, model, *(float*)&px, *(float*)&py, *(float*)&pz, r, envBox ? "game's 30 cm" : "real-size"); }
+    } __except (1) {}
+    if (g_headChunks <= 0) return r;
+    __try {
+        static DWORD headModel = 0, chunkModel = 0;
+        if (!headModel) {
+            headModel = ((DWORD (__cdecl*)(const char*))0x529E30)((const char*)0x6B72D0);
+            // our own bigger chunk (mini.vpp limb-chunk = the arm piece x1.4) when installed, else the game's arm piece
+            const char* cn = MiniHas("limb-chunk.rxm") ? "limb-chunk.rfm" : (const char*)(0x6B72D0 + 0x18);
+            chunkModel = ((DWORD (__cdecl*)(const char*))0x529E30)(cn);
+            Log("gore: head gib chunks - head piece model %08X (%s), chunk model %08X (%s)", headModel, (const char*)0x6B72D0,
+                chunkModel, cn);
+        }
+        if (model != headModel || !chunkModel) return r;
+        if (!g_chunkSpawnOk) return r;
+        float base[3] = { *(float*)&px, *(float*)&py, *(float*)&pz };
+        int made = 0;
+        for (int i = 0; i < g_headChunks && i < 4; ++i) {
+            float p[3] = { base[0] + ChunkRand(-0.06f, 0.06f), base[1] + ChunkRand(0.0f, 0.08f), base[2] + ChunkRand(-0.06f, 0.06f) };
+            float shortLife = *(float*)&life;              // v1.73: as long as the head piece (GibPieceSeconds)
+            DWORD tr = *(volatile int*)0x666DF8 < 0x30 ? trail : 0xFFFFFFFF;   // a blood trail only while effect slots are free
+            GibPhysSmall(true);
+            DWORD c = spawn(chunkModel, *(DWORD*)&p[0], *(DWORD*)&p[1], *(DWORD*)&p[2], f0, f1, f2, f3, f4, f5, f6, f7, f8,
+                            flags, k2000, kc, ten, *(DWORD*)&shortLife, zero, minus1, tr);
+            GibPhysSmall(false);
+            PieceAgeTrack(c);                                     // v1.74
+            if (!c) continue;
+            BleedTrack(c);                                        // v1.66
+            DWORD phys = *(volatile DWORD*)(c + 0x234);
+            if (phys) {
+                float a = ChunkRand(0.0f, 6.2832f), s = ChunkRand(0.7f, 1.8f);      // they land within ~1.5 m
+                static float v[3]; v[0] = cosf(a) * s; v[1] = ChunkRand(1.0f, 2.4f); v[2] = sinf(a) * s;
+                ((void (__fastcall*)(DWORD, DWORD, float*))0x53FFA0)(phys, 0, v);
+                ((void (__fastcall*)(DWORD, DWORD, float*))0x53FE40)(phys, 0, v);
+            }
+            ++made;
+        }
+        if (g_chunkLogs++ < 10) Log("gore: head gib - %d extra chunk(s) thrown", made);
+    } __except (1) { if (g_chunkLogs++ < 10) Log("gore: head gib chunks raised an exception"); }
+    return r;
+}
+static void GunPoolNote(DWORD ent);
 static int __cdecl CritDecide(DWORD ent, DWORD corpse)
 {
+    __try {                               // v1.63: the gun interrogation kill (an interrogation running, no env / prop kill)
+        if (g_gunPool && *(volatile DWORD*)kCurrentInterrogation && !*(volatile DWORD*)0x7D112C) {
+            int spot = *(volatile int*)(ent + 0x9D8);
+            static int logs = 0;
+            if (logs++ < 20) Log("gun pool: interrogation kill, hit spot %d%s", spot, spot == 5 ? " (head) - pool" : " - no pool");
+            if (spot == 5) GunPoolNote(ent);
+        }
+    } __except (1) {}
     if (g_goreGunHeads != 3) return 0;
     __try {
         if (*(volatile int*)(ent + 0x9D8) != 5) return 0;          // not a head hit: arms / legs as in the game
@@ -2695,6 +5901,9 @@ struct PendingMarks { bool active, useTimer; const KillMarks* k; DWORD handle, m
 static PendingMarks g_pend = {};
 // v0.47: marks with a delay (multi-hit kills) wait in a small queue, painted on the victim found by its handle
 struct SchedMark { DWORD due, handle; WMark m; float jx, jy; const char* name; };
+// v1.118 (user, Nov 29: in photo mode the blood shows before the hit): timed marks run on the GAME clock [0x676BCC]
+// (game ms; it stops in a pause / photo true freeze and follows slow motion and frame drops) instead of the PC clock.
+static DWORD MarkClock() { __try { return *(volatile DWORD*)0x676BCC; } __except (1) { return GetTickCount(); } }
 static SchedMark g_sched[48]; static int g_schedN = 0;
 static DWORD VictimMesh(DWORD handle)
 {
@@ -2717,9 +5926,10 @@ static int PaintMark(DWORD mesh, const WMark& m, float jx, float jy)
 }
 static void RunSchedule()
 {
-    DWORD now = GetTickCount();
+    DWORD now = MarkClock();
     for (int i = 0; i < g_schedN; ) {
         SchedMark& e = g_sched[i];
+        if ((int)(e.due - now) > 60000) { g_sched[i] = g_sched[--g_schedN]; continue; }   // clock reset (level load)
         if ((int)(now - e.due) < 0) { ++i; continue; }
         DWORD mesh = VictimMesh(e.handle);
         int ok = (mesh && DecalRoom(0.9f, 8)) ? PaintMark(mesh, e.m, e.jx, e.jy) : 0;
@@ -2735,7 +5945,7 @@ static void PaintKillMarks(DWORD mesh, DWORD handle, const KillMarks* k, const c
     DWORD now = GetTickCount();
     for (const WMark& m : k->m) {
         if (m.size <= 0) continue;
-        if (m.ms > 0 && g_schedN < 48) { g_sched[g_schedN++] = { now + (DWORD)m.ms, handle, m, jx, jy, k->name }; ++later; continue; }
+        if (m.ms > 0 && g_schedN < 48) { g_sched[g_schedN++] = { MarkClock() + (DWORD)m.ms, handle, m, jx, jy, k->name }; ++later; continue; }
         ++want;
         int before = n;
         n += PaintMark(mesh, m, jx, jy);
@@ -2747,8 +5957,14 @@ static void PaintKillMarks(DWORD mesh, DWORD handle, const KillMarks* k, const c
 // called every frame (mouse poll) and right after the grab: paint once the game's blood-drop timer has run out
 static void PropStartPoll();
 static void HookFxTick();
+static void LimitMonitorTick();
+static void PhysPoolPush();
+static void GibBloodTick();
 static void GorePendingUpdate()
 {
+    PhysPoolPush();                                          // v1.75
+    LimitMonitorTick();                                      // v1.65
+    GibBloodTick();                                          // v1.66
     PropStartPoll();
     RunSchedule();
     HookFxTick();                                            // v0.84
@@ -2851,7 +6067,7 @@ static void PropSchedule(DWORD g, const KillMarks* k, int id, DWORD handle, cons
     float jx = g_goreVary ? Jit(0.015f) : 0, jy = g_goreVary ? Jit(0.015f) : 0;
     DWORD now = GetTickCount();
     for (const WMark& m : k->m)
-        if (m.size > 0 && g_schedN < 48) g_sched[g_schedN++] = { now + (DWORD)m.ms, handle, m, jx, jy, k->name };
+        if (m.size > 0 && g_schedN < 48) g_sched[g_schedN++] = { MarkClock() + (DWORD)m.ms, handle, m, jx, jy, k->name };
     g_propDoneV = handle;
 }
 // v0.84 (test): MEAT HOOK IMPALE blood. The Meat1 hook spots reuse the zoo's tiki kill (group "Zoo Tiki Impale",
@@ -2982,7 +6198,7 @@ static void HookFire(DWORD g, DWORD v, const char* how)
     else {
         DWORD now0 = GetTickCount();
         for (const WMark& m : kHookMarks.m)
-            if (m.size > 0 && g_schedN < 48) g_sched[g_schedN++] = { now0 + (DWORD)m.ms, v, m, 0, 0, kHookMarks.name };
+            if (m.size > 0 && g_schedN < 48) g_sched[g_schedN++] = { MarkClock() + (DWORD)m.ms, v, m, 0, 0, kHookMarks.name };
         g_propDoneV = v;
         Log("hook kill: marks timed from %s", how);
     }
@@ -3054,10 +6270,11 @@ static void __cdecl HookOnSpawn(const DWORD* f)
 static bool HookBone(DWORD ent, const char* bone, float upOff, float fwdOff, float* out);
 static bool HookHeadPoint(DWORD ent, float upOff, float fwdOff, float* out) { return HookBone(ent, "male-head", upOff, fwdOff, out); }
 static bool HookMouth(DWORD ent, float* out) { return HookHeadPoint(ent, 0.08f, 0.10f, out); }
+bool g_boneRaw = false;   // v1.137: true = read the bone matrices as they are (no 0x529800 pose evaluation)
 static bool HookBone(DWORD ent, const char* bone, float upOff, float fwdOff, float* out)
 {
     DWORD mesh = *(volatile DWORD*)(ent + 0x94); if (!mesh) return false;
-    ((void (__cdecl*)(DWORD))0x529800)(mesh);
+    if (!g_boneRaw) ((void (__cdecl*)(DWORD))0x529800)(mesh);
     DWORD skel = *(volatile DWORD*)(mesh + 0x474), mats = *(volatile DWORD*)(mesh + 8);
     if (!skel || !mats) return false;
     int n = *(volatile int*)(skel + 0x48) + *(volatile int*)(skel + 0x4C);
@@ -3080,6 +6297,200 @@ static bool HookBone(DWORD ent, const char* bone, float upOff, float fwdOff, flo
     return true;
 }
 static bool HookMouth(DWORD ent, float* out);
+// v1.131 NOOSE MOUTH BLOOD (user, Nov 29, Extended Cut only: "blood drip from his mouth after the body settles, kinda
+// like the jail cell slam"). The noose victim = player +0x878 while the interrogation runs; once his track plays
+// male_noose_die (killed, not let go) and he has hung still for a moment, free game blood drops fall from the mouth:
+// a short run, then a slow drip for a minute (they land as floor splats under him). [Gore] EnvKillBlood (Extended).
+extern int g_envKillBlood;
+static float g_nooseDripDown = 0.05f;   // v1.137: [Developer] NooseDripDown (metres, negative = down)
+static bool VictimPlays(DWORD ent, const char* part)
+{
+    DWORD mesh = *(volatile DWORD*)(ent + 0x94); if (!mesh) return false;
+    int nt = *(volatile int*)(mesh + 0x10);
+    for (int i = 0; i < nt && i < 6; ++i) {
+        int idx = *(volatile int*)(mesh + 0x14 + i * 0x2C);
+        if (idx >= 0 && idx < 0xC80 && strstr((const char*)(0xC9C988 + idx * 0x24), part)) return true;
+    }
+    return false;
+}
+static void NooseBloodTick(bool interrogating)
+{
+    // v1.132: the corpse list (0x6285A0, 0x668 each, vtable 0x5FF528) is searched for a new body playing male_noose_die.
+    // v1.135 painted body marks - Deck: "looks like it's being stamped slowly, not natural" -> dropped.
+    // v1.136 = the JAIL CELL DOOR'S OWN DRIP. Prison Cell Door: "+EffectPos2 neck / +EffectDeath2 env_kill_celld_head"
+    // (an 8.3 s particle drip, prison2.vpp). Parser 0x4D5CB2 / 0x4D60A5: group record +0x0E = EffectPos2 (1 = head),
+    // +0x24 = EffectDeath2 id. At the death (0x4C3EF0, 0x4C418F) the game spawns that id at the victim's head tag
+    // (0x5298E0, the LIVE victim - right spot, unlike our corpse bone reads) or, for any other EffectPos2, at the hotspot.
+    // The noose group has the slot empty: on Extended Cut it is filled with head + env_kill_celld_head; Original puts the
+    // record's own values back. The effect file is added to prison3.vpp by the level part (recipe prison3_noose_drip.py);
+    // a level without the file does not spawn it.
+    static DWORD rec = 0, scanT = 0, seenH = 0; static BYTE origPos = 0; static int origId = -1, applied = -2; static float origOff[3] = {};
+    (void)interrogating;
+    DWORD now = GetTickCount();
+    if (now - scanT < 500) return;
+    scanT = now;
+    __try {
+        int cnt = *(volatile int*)0x7E2E14;
+        DWORD g = 0;
+        if (cnt > 0 && cnt <= 32) {
+            int ord = ((int (__cdecl*)(const char*))0x4D1450)("Prison Noose");
+            if (ord >= 0) for (int i = 0; i < cnt; ++i) { DWORD s2 = *(volatile DWORD*)(0x7E2DC0 + 4 * i); if (s2 && *(volatile int*)s2 == ord) { g = s2; break; } }
+        }
+        if (!g) { rec = 0; applied = -2; return; }
+        if (g != rec) {                                   // freshly built from the table
+            rec = g; applied = -2;
+            origPos = *(volatile BYTE*)(g + 0x0E); origId = *(volatile int*)(g + 0x24);
+            for (int k = 0; k < 3; ++k) origOff[k] = *(volatile float*)(g + 0x38 + 4 * k);
+        }
+        // v1.144 (user picked: drop the noose drip - it is placed once where the head is at death start, the body then
+        // drops and swings, so it showed at the leg / back / beside him; retail has none): always the record's own values.
+        int want = -1;
+        if (want != applied) {
+            // v1.137 (Deck 1.136: the drip floated ABOVE him): env_kill_celld_head is authored for the cell door's "neck"
+            // spot = the hotspot at the Punisher's FEET height - the drip itself sits ~1.5 m up inside the effect. At the
+            // head it came out ~1.5 m over the head. The group's effect offset (+0x38/+0x3C/+0x40, added after the
+            // hotspot turn; the noose has no first death effect that would share it) is set to 1.53 m down: the
+            // authored neck height + 8 cm from the head tag down to the mouth.
+            // v1.141 (Deck 1.140 screen 20261201154124: the drip column started at the LOWER LEG): -1.53 was far too low;
+            // 0 floated over the head (1.136) -> -0.15 (mouth just under the head tag).
+            // v1.142 (Deck 1.141 screen 20261201160026: column starts at the upper back / shoulder) -> +0.05.
+            if (want >= 0) { *(volatile BYTE*)(g + 0x0E) = 1; *(volatile int*)(g + 0x24) = want;
+                             *(volatile float*)(g + 0x38) = 0; *(volatile float*)(g + 0x3C) = g_nooseDripDown; *(volatile float*)(g + 0x40) = 0; }
+            else { *(volatile BYTE*)(g + 0x0E) = origPos; *(volatile int*)(g + 0x24) = origId;
+                   for (int k = 0; k < 3; ++k) *(volatile float*)(g + 0x38 + 4 * k) = origOff[k]; }
+            applied = want;
+            if (want >= 0) Log("noose blood: Prison Noose 2nd death effect = env_kill_celld_head (id %d) at the head, %.2f m down (retail offset %.2f %.2f %.2f) - the jail cell drip", want, g_nooseDripDown, origOff[0], origOff[1], origOff[2]);
+            else Log("noose blood: Prison Noose 2nd death effect = retail (%d) - no drip (v1.144)", origId);
+        }
+        for (int i = 0; i < 64; ++i) {                    // log only: the hanged body
+            DWORD c = 0x6285A0 + i * 0x668;
+            if (*(volatile DWORD*)c != 0x5FF528) continue;
+            DWORD ch = *(volatile DWORD*)(c + 0x14);
+            if (ch == seenH) continue;
+            char an[32]; if (!CorpseAnimName(c, an, sizeof(an)) || !strstr(an, "male_noose_die")) continue;
+            seenH = ch;
+            Log("noose blood: corpse %08X hanged (drip %s)", c, applied >= 0 ? "on" : "off");
+            break;
+        }
+    } __except (1) { rec = 0; }
+}
+// v1.138 NOOSE ANIM SPEED LOG (user, Nov 30: the hanging thug "struggles very fast, like fast forward"; the noose .rfa
+// files are byte-identical in PC / Xbox / PS2 builds, so the speed comes from how they are played). While the Prison
+// Noose runs: every 100 ms the victim's and the Punisher's animation tracks (mesh +0x14, 0x2C each: +0 anim index,
+// +4..+0x28 raw fields - one of them is the play time) + the interrogation progress (player +0x1648, its velocity
+// +0x164C), the stick the game reads (0x7E2E98 pretend stick) and the frame time 0x6769EC. Real ms since the start
+// lets the play time be compared with the clock. [Developer] NooseAnimLog (1.138 test: on), 600 lines per noose.
+static int g_nooseAnimLog = 0;
+static void LogTracks(const char* who, DWORD ent)
+{
+    DWORD mesh = ent ? *(volatile DWORD*)(ent + 0x94) : 0; if (!mesh) return;
+    int nt = *(volatile int*)(mesh + 0x10);
+    for (int i = 0; i < nt && i < 5; ++i) {
+        DWORD tr = mesh + 0x14 + i * 0x2C; int idx = *(volatile int*)tr;
+        const char* an = (idx >= 0 && idx < 0xC80) ? (const char*)(0xC9C988 + idx * 0x24) : "?";
+        // v1.140 (track layout from the mesh update 0x52E5ED / play 0x52C070): +4 start time, +8 TIME NOW (both int),
+        // +0xC end (100000000 = none), +0x14 flags (4 = backwards), +0x18 SPEED (float, time += frame delta x speed),
+        // +0x1C weight, +0x24 fade-out step
+        volatile int* n = (volatile int*)tr; volatile float* f = (volatile float*)tr;
+        Log("noose anim:   %s %d '%.22s' time %d (start %d) speed %.3f weight %.3f flags %X fade %.3f", who, i, an,
+            n[2], n[1], f[6], f[7], n[5], f[9]);
+    }
+}
+// v1.141 NOOSE STRUGGLE SPEED (user, Dec 1: 1.140 log = the struggle loops play at the normal rate, 4770 units/s, no
+// restarts - male_noose_1..4 / pnsh_noose_1..4 are 6400-unit (1.33 s) loops, byte-identical in every build, so the fast look
+// is authored). [Gameplay] NooseStruggleSpeed 0 = 100 % (retail), 1 = 75 %, 2 = 60 %, 3 = 50 %. Every frame while the
+// Prison Noose runs, the thug's AND Frank's noose_1..4 tracks (they are a synced pair: same time) get only that share of
+// the time the game advanced since our last write (track +8 = time; loops wrap at 6400). noose_start / noose_die untouched.
+static int g_nooseSpeed = 1;   // v1.147: fixed 75 % on noose_4 (user approved 1.146; menu row + ini key removed)
+// v1.142 (Deck 1.141: no change - log still 480 / 100 ms): looping tracks do NOT keep their own time. 0x52E0B0 advances ONE
+// shared loop phase per mesh, mesh +0x29C (0..1, step = dt x 4800 / weighted loop length), then sets every looping
+// track's time = start + (end - start) x (phase - track +0x20). So the phase is slowed: each frame the change since our
+// last write is scaled by k (wrap at 1). Only while that mesh plays a noose_1..4 track.
+// v1.143 (user, 1.142 at 75 %: "getting better - only slow down noose 4, that's the fastest"): the slowdown is weighted by
+// noose_4's blend weight (track +0x1C) on the thug: noose_1..3 play at full speed, noose_4 at the chosen speed, the blend
+// in between eases over. Frank uses the thug's weight, so the pair stays in step.
+static float g_noose4w = 0.0f;
+static bool NoosePlaysLoop(DWORD mesh)
+{
+    int nt = *(volatile int*)(mesh + 0x10);
+    bool any = false; float w4 = 0.0f;
+    for (int i = 0; i < nt && i < 8; ++i) {
+        int idx = *(volatile int*)(mesh + 0x14 + i * 0x2C);
+        if (idx < 0 || idx >= 0xC80) continue;
+        const char* an = (const char*)(0xC9C988 + idx * 0x24);
+        const char* u = strstr(an, "_noose_");
+        if (u && u[7] >= '1' && u[7] <= '4' && u[8] == '.' && (!strncmp(an, "male_", 5) || !strncmp(an, "pnsh_", 5))) {
+            any = true;
+            if (u[7] == '4') { float w = *(volatile float*)(mesh + 0x14 + i * 0x2C + 0x1C); if (w > w4) w4 = w; }
+        }
+    }
+    if (any) g_noose4w = w4 > 1.0f ? 1.0f : w4;
+    return any;
+}
+static void NooseSlowTracks(DWORD ent, float* last, float k)
+{
+    DWORD mesh = ent ? *(volatile DWORD*)(ent + 0x94) : 0;
+    if (!mesh || !NoosePlaysLoop(mesh)) { *last = -1.0f; return; }
+    volatile float* ph = (volatile float*)(mesh + 0x29C);
+    float p = *ph;
+    if (!(p >= 0.0f && p <= 1.0f)) { *last = -1.0f; return; }
+    if (*last >= 0.0f) {
+        float d = p - *last; if (d < 0.0f) d += 1.0f;
+        float ke = 1.0f - (1.0f - k) * g_noose4w;          // v1.143: only noose_4 is slowed
+        if (d < 0.5f) { p = *last + d * ke; if (p >= 1.0f) p -= 1.0f; *ph = p; }
+    }
+    *last = p;
+}
+static void NooseSpeedTick(bool interrogating)
+{
+    static float thLast = -1.0f, frLast = -1.0f; static bool on = false;
+    static const float kShare[4] = { 1.0f, 0.75f, 0.60f, 0.50f };
+    int sel = (g_nooseSpeed < 0 || g_nooseSpeed > 3) ? 0 : g_nooseSpeed;
+    bool noose = false;
+    __try {
+        DWORD cur = (interrogating && sel) ? *(volatile DWORD*)kCurrentInterrogation : 0;
+        if (cur) { int ord = ((int (__cdecl*)(const char*))0x4D1450)("Prison Noose"); noose = ord >= 0 && *(volatile int*)cur == ord; }
+        if (!noose) { on = false; return; }
+        if (!on) { on = true; thLast = frLast = -1.0f;
+                   Log("noose speed: struggle loops at %d %%", (int)(kShare[sel] * 100 + 0.5f)); }
+        DWORD pl = *(volatile DWORD*)0x6B70FC; if (!pl) return;
+        DWORD vh = *(volatile DWORD*)(pl + 0x878);
+        DWORD ve = (vh && vh != 0xFFFFFFFF) ? ((DWORD (__cdecl*)(DWORD))0x4A9460)(vh) : 0;
+        NooseSlowTracks(ve, &thLast, kShare[sel]);
+        NooseSlowTracks(pl, &frLast, kShare[sel]);
+    } __except (1) { on = false; }
+}
+static void NooseAnimTick(bool interrogating)
+{
+    static DWORD t0 = 0, last = 0; static int lines = 0; static bool on = false;
+    NooseSpeedTick(interrogating);                       // v1.141
+    if (!g_nooseAnimLog) return;
+    __try {
+        bool noose = false;
+        DWORD cur = interrogating ? *(volatile DWORD*)kCurrentInterrogation : 0;
+        if (cur) {
+            int ord = ((int (__cdecl*)(const char*))0x4D1450)("Prison Noose");
+            noose = ord >= 0 && *(volatile int*)cur == ord;
+        }
+        if (!noose) { if (on) Log("noose anim: interrogation over (%d ms)", (int)(GetTickCount() - t0)); on = false; return; }
+        DWORD now = GetTickCount();
+        if (!on) { on = true; t0 = now; last = 0; lines = 0;
+                   Log("noose anim: START - columns = track fields +4..+0x28 as floats (one is the play time); progress / velocity / stick / frame dt per line"); }
+        if (now - last < 100 || lines > 600) return;
+        last = now;
+        DWORD pl = *(volatile DWORD*)0x6B70FC; if (!pl) return;
+        DWORD vh = *(volatile DWORD*)(pl + 0x878);
+        DWORD ve = (vh && vh != 0xFFFFFFFF) ? ((DWORD (__cdecl*)(DWORD))0x4A9460)(vh) : 0;
+        Log("noose anim: +%d ms  progress %.3f  velocity %.3f  stick %.2f  stage %d  fade %.2f  frame dt %.4f", (int)(now - t0),
+            *(volatile float*)(pl + 0x1648), *(volatile float*)(pl + 0x164C), *(volatile float*)0x7E2E98,
+            *(volatile int*)0x7D3B7C, *(volatile float*)0x7D3B6C, *(volatile float*)0x6769EC);   // v1.140: + stage / fade
+        { DWORD tm = ve ? *(volatile DWORD*)(ve + 0x94) : 0, fm = *(volatile DWORD*)(pl + 0x94);   // v1.142: shared loop phase
+          Log("noose anim:   loop phase thug %.3f  frank %.3f", tm ? *(volatile float*)(tm + 0x29C) : -1.0f, fm ? *(volatile float*)(fm + 0x29C) : -1.0f); }
+        LogTracks("thug", ve);
+        LogTracks("frank", pl);
+        lines += 8;
+    } __except (1) { on = false; }
+}
 static void HookWatchTick()
 {
     if (!g_hookWatchV) return;
@@ -3345,6 +6756,13 @@ static void HookAnimTick()
         int n = *(volatile int*)0x7E2E14; if (n <= 0 || n > 64) { rec = 0; slot = nullptr; return; }
         static int ord = -1; static DWORD ordAt = 0;
         if (ord < 0 || GetTickCount() - ordAt > 3000) { ord = ((int (__cdecl*)(const char*))0x4D1450)("Meat Hook Impale"); ordAt = GetTickCount(); }
+        {   // v1.99 (a player, Nov 26: tiki + meat hook kills missing, blowtorch fine): once per run, say in the log
+            // whether the game loaded OUR tables (the group exists only there) - both kills live in them
+            static int told = 0;
+            if (!told) { told = 1;
+                if (ord < 0) Log("tables: Extended Cut's tables are NOT loaded (no 'Meat Hook Impale' kill group) - the tiki torch and meat hook kills are OFF. Run Install.exe again (after the Gore Patch 3.7 US)");
+                else Log("tables: Extended Cut's tables loaded ('Meat Hook Impale' = %d) - tiki torch and meat hook kills available", ord); }
+        }
         if (ord < 0) { rec = 0; slot = nullptr; return; }
         DWORD found = 0;
         for (int i = 0; i < n; ++i) { DWORD r = *(volatile DWORD*)(0x7E2DC0 + i * 4); if (r && *(volatile int*)r == ord) { found = r; break; } }
@@ -3497,8 +6915,177 @@ static void SplatTestTick()
         }
     } __except (1) { Log("splat test raised an exception"); }
 }
+// ---- v1.63: blood pool under the head after the gun interrogation kill (the 2004 Flashback video). The pool = mini.vpp
+// ec_bloodpool.rxe (the Mansion bear trap's floor pool only, ds_bloodpool; installer / tools ec_gunpool.py). The game's
+// effect list (effects.tbl, 0x6A1CD8 + id * 0x70, count [0x6B64F8], cap 750) gets an entry "ec_bloodpool" copied from
+// env_kill_bear_trp (+0 name, +0x18 VFX file); its VFX is loaded on first use like the game does (0x50FB40 find,
+// 0x50FC50(name, 0, 1, -1) load). The bear trap pool sits at (+0.15, +1.22) in its own frame from where it is spawned
+// (see the hook pool), so it is spawned that much back with a plain frame. Re-spawned every 20 s, 5 times (~2 min).
+struct GunPool { DWORD due, corpse; float pos[3]; DWORD room; int n; float frame[9]; };   // v1.145: + frame (kept)
+static GunPool g_gunPools[8]; static int g_gunPoolN = 0;
+static float g_poolLift = 0.03f;          // [Developer] PoolLift (m above the floor)
+static int g_poolTestVk = 0;              // [Developer] PoolTestKey: a key that drops a pool 1.5 m in front of the Punisher
+static int GunPoolId()
+{
+    typedef int (__cdecl* Find_t)(const char*);
+    static int bad = 0;
+    if (bad) return -1;
+    __try {
+        int id = ((Find_t)0x40E440)("ec_bloodpool");
+        if (id >= 0) return id;
+        int cnt = *(volatile int*)0x6B64F8, t = ((Find_t)0x40E440)("env_kill_bear_trp");
+        BYTE* src = t >= 0 ? (BYTE*)(0x6A1CD8 + t * 0x70) : nullptr;
+        if (!src || cnt <= t || cnt >= 750 || _stricmp((const char*)src, "env_kill_bear_trp") || _strnicmp((const char*)src + 0x18, "env_kill_bear_trp", 17)) {
+            bad = 1; Log("gun pool: effect list not as expected (count %d, bear trap %d) - no pool", cnt, t); return -1;
+        }
+        BYTE* rec = (BYTE*)(0x6A1CD8 + cnt * 0x70);
+        memcpy(rec, src, 0x70);
+        memset(rec, 0, 0x18); strcpy((char*)rec, "ec_bloodpool");
+        memset(rec + 0x18, 0, 0x48); strcpy((char*)rec + 0x18, "ec_bloodpool.rfe");     // as the game stores it
+        // record: +0x54 / +0x58 sound / ambient (-1 = none), +0x60 = $Radius (the bear trap has 2 m: in normal play the
+        // pool is not drawn when the camera is farther than that - seen only up close in its own kill; photo mode showed it)
+        float r0 = *(float*)(rec + 0x60);
+        if (r0 > 0.5f && r0 < 100.0f) *(float*)(rec + 0x60) = 30.0f;
+        Log("gun pool: radius %.1f -> %.1f", r0, *(float*)(rec + 0x60));
+        *(volatile int*)0x6B64F8 = cnt + 1;
+        id = ((Find_t)0x40E440)("ec_bloodpool");
+        Log("gun pool: effect \"ec_bloodpool\" added to the effect list as %d (was %d effects)", id, cnt);
+        if (id < 0) bad = 1;
+        return id;
+    } __except (1) { bad = 1; Log("gun pool: effect setup raised an exception - no pool"); return -1; }
+}
+static bool GunPoolVfx(int id)
+{
+    const char* vfx = (const char*)(0x6A1CD8 + id * 0x70 + 0x18);
+    typedef DWORD (__cdecl* FindV_t)(const char*, int);
+    if (((FindV_t)0x50FB40)(vfx, -1) || ((FindV_t)0x50FB40)(vfx, (int)0xBAADF00D)) return true;
+    ((void (__cdecl*)(const char*, int, int, int))0x50FC50)(vfx, 0, 1, -1);
+    bool ok = ((FindV_t)0x50FB40)(vfx, -1) != 0;
+    static int logs = 0;
+    if (logs++ < 5) Log("gun pool: %s loaded from mini.vpp: %s", vfx, ok ? "yes" : "NO (mini.vpp without ec_bloodpool.rxe?)");
+    return ok;
+}
+static void GunPoolPush(const float* head, DWORD room, DWORD corpse, DWORD due)
+{
+    if (g_gunPoolN >= 8) return;
+    GunPool& g = g_gunPools[g_gunPoolN++];
+    g.due = due; g.corpse = corpse; g.room = room; g.n = 0;
+    for (int k = 0; k < 3; ++k) g.pos[k] = head[k];
+    g.frame[0] = -1000.0f;                                       // v1.145: set at the first spawn
+}
+static void GunPoolNote(DWORD ent)
+{
+    float hp[3];
+    if (!HookBone(ent, "male-head", 0, 0, hp)) for (int k = 0; k < 3; ++k) hp[k] = *(volatile float*)(ent + 0x1C + 4 * k);
+    DWORD pl = *(volatile DWORD*)0x6B70FC;
+    hp[1] = pl ? *(volatile float*)(pl + 0x20) : *(volatile float*)(ent + 0x20);        // the floor: the Punisher's feet
+    GunPoolPush(hp, *(volatile DWORD*)(ent + 0x98), *(volatile DWORD*)(ent + 0x14), GetTickCount() + 1500);
+}
+static void GunPoolTick()
+{
+    {   // v1.63: the meat hook / tiki pool (env_kill_bear_trp) had the same 2 m draw range - the author's "puddle
+        // disappears fast" (gone as soon as the kill camera left). 30 m for it too, once the effect list is there.
+        static bool done = false;
+        if (!done && *(volatile int*)0x6B64F8 > 0) {
+            done = true;
+            __try {
+                int t = ((int (__cdecl*)(const char*))0x40E440)("env_kill_bear_trp");
+                float* r = t >= 0 ? (float*)(0x6A1CD8 + t * 0x70 + 0x60) : nullptr;
+                if (r && *r > 0.5f && *r < 10.0f) { Log("gun pool: env_kill_bear_trp draw range %.1f -> 30 m (hook / tiki pools)", *r); *r = 30.0f; }
+            } __except (1) {}
+        }
+    }
+    if (g_poolTestVk) {                                           // dev: drop one in front of the Punisher
+        static bool was = false;
+        bool k = (GetAsyncKeyState(g_poolTestVk) & 0x8000) != 0;
+        DWORD pl = *(volatile DWORD*)0x6B70FC;
+        if (k && !was && pl && !*(volatile BYTE*)0x736109) {     // not paused
+            __try {
+                float fw[3]; HookFloorFwd(pl, fw);
+                float p[3] = { *(volatile float*)(pl + 0x1C) + fw[0] * 2.0f, *(volatile float*)(pl + 0x20), *(volatile float*)(pl + 0x24) + fw[2] * 2.0f };
+                {   // dev: also throw 3 head-gib chunks 1 m ahead, 1.5 m up (the same spawn as Hook_GibPiece)
+                    float cp[3] = { *(volatile float*)(pl + 0x1C) - fw[0], *(volatile float*)(pl + 0x20) + 1.5f, *(volatile float*)(pl + 0x24) - fw[2] };
+                    DWORD fr[9]; for (int k = 0; k < 9; ++k) fr[k] = *(volatile DWORD*)(pl + 0x28 + 4 * k);
+                    float ten = 10.0f, life = 15.0f; DWORD hm = ((DWORD (__cdecl*)(const char*))0x529E30)((const char*)0x6B72D0);
+                    int keep = g_headChunks; if (!keep) g_headChunks = 3;
+                    Hook_GibPiece(hm, *(DWORD*)&cp[0], *(DWORD*)&cp[1], *(DWORD*)&cp[2], fr[0], fr[1], fr[2], fr[3], fr[4], fr[5], fr[6], fr[7], fr[8],
+                                  0x43, 0x2000, *(volatile DWORD*)0x61E95C, *(DWORD*)&ten, *(DWORD*)&life, 0, 0xFFFFFFFF, *(volatile DWORD*)0x6B6A04);
+                    g_headChunks = keep;
+                    Log("gun pool: test - a head piece + chunks thrown at %.2f %.2f %.2f", cp[0], cp[1], cp[2]); }
+                // dev: one pool 3 m straight ahead (HookFloorFwd gives the Punisher's BACK direction)
+                float pq[3] = { *(volatile float*)(pl + 0x1C) - fw[0] * 3.0f, p[1], *(volatile float*)(pl + 0x24) - fw[2] * 3.0f };
+                GunPoolPush(pq, *(volatile DWORD*)(pl + 0x98), 0, GetTickCount());
+                Log("gun pool: test pool at %.2f %.2f %.2f (Punisher %.2f %.2f %.2f, facing %.2f %.2f)", p[0], p[1], p[2],
+                    *(volatile float*)(pl + 0x1C), *(volatile float*)(pl + 0x20), *(volatile float*)(pl + 0x24), fw[0], fw[2]);
+                int ba = ((int (__cdecl*)(const char*))0x40E440)("blood_area");   // a known global effect at the same spot
+                static float bp[3]; bp[0] = p[0]; bp[1] = p[1] + 0.3f; bp[2] = p[2];
+                {   int bt = ((int (__cdecl*)(const char*))0x40E440)("env_kill_bear_trp");          // dev: the level's own pool, if any
+                    static float tp[3]; tp[0] = *(volatile float*)(pl + 0x1C) + 2.0f; tp[1] = p[1]; tp[2] = *(volatile float*)(pl + 0x24) + 2.0f;
+                    volatile float* R = (volatile float*)(pl + 0x28);
+                    tp[0] -= (kHookPoolSide * R[0] + 1.22f * R[6]); tp[2] -= (kHookPoolSide * R[2] + 1.22f * R[8]);
+                    if (bt >= 0) Log("gun pool: test env_kill_bear_trp (id %d) -> %d", bt, ((int (__cdecl*)(int, DWORD, DWORD, DWORD, DWORD, DWORD, int, DWORD))0x40E5C0)(bt, *(volatile DWORD*)(pl + 0x98), (DWORD)tp, pl + 0x28, 0, 0xFFFFFFFF, -1, 0xFFFFFFFF)); }
+                if (ba >= 0) Log("gun pool: test blood_area -> %d", ((int (__cdecl*)(int, DWORD, DWORD, DWORD, DWORD, DWORD, int, DWORD))0x40E5C0)(ba, *(volatile DWORD*)(pl + 0x98), (DWORD)bp, pl + 0x28, 0, 0xFFFFFFFF, -1, 0xFFFFFFFF));
+            } __except (1) {}
+        }
+        was = k;
+    }
+    if (!g_gunPoolN) return;
+    DWORD now = GetTickCount();
+    if (g_poolTestVk) { static DWORD t0 = 0; if (now - t0 > 2000) { t0 = now;
+        int th = -2, tm = -2; __try { th = ((int (__cdecl*)(const char*))0x50BE30)("ds_bloodpool.tga"); tm = ((int (__cdecl*)(const char*))0x50BE30)("ds_bloodmist02.tga"); } __except (1) {}
+        Log("gun pool: live effects %d, texture ds_bloodpool %d, ds_bloodmist02 %d", *(volatile int*)0x666DF8, th, tm); } }
+    for (int i = 0; i < g_gunPoolN; ) {
+        GunPool& g = g_gunPools[i];
+        if ((int)(now - g.due) < 0) { ++i; continue; }
+        __try {
+            if (g.n == 0 && g.corpse) {                          // where the head ended up (the body fell after the shot)
+                DWORD c = ((DWORD (__cdecl*)(DWORD))0x4A8D20)(g.corpse);
+                float hp[3];
+                if (c && HookBone(c, "male-head", 0, 0, hp)) { g.pos[0] = hp[0]; g.pos[2] = hp[2]; g.room = *(volatile DWORD*)(c + 0x98); }
+            }
+            int id = GunPoolId();
+            if (id < 0 || !GunPoolVfx(id)) { g = g_gunPools[--g_gunPoolN]; continue; }
+            if (*(volatile int*)0x666DF8 >= 0x38) { g.due = now + 1000; ++i; continue; }    // keep 8 effect slots free
+            // v1.63: the frame of the Punisher (any upright frame works; the hook pool used the victim's) - pool offset
+            // turned with it, as the hook code does
+            // v1.145 (Deck 1.144: stump pools floating at hip height, tilted; "one puddle disappeared, a new one appeared"):
+            // the Punisher's frame carries his AIM PITCH (the pool tilted and rose with the offset) and each re-spawn took
+            // his frame of that moment (the pool jumped). Now: his YAW only (upright, flat), taken once and kept.
+            static float pos[3], frame[9];
+            if (g.frame[0] < -999.0f) {
+                DWORD plf = *(volatile DWORD*)0x6B70FC;
+                float rx = 1, rz = 0, fx = 0, fz = 1;              // his own right / forward rows, pitch removed
+                if (plf) { rx = *(volatile float*)(plf + 0x28); rz = *(volatile float*)(plf + 0x30);
+                           fx = *(volatile float*)(plf + 0x40); fz = *(volatile float*)(plf + 0x48); }
+                float l = sqrtf(rx * rx + rz * rz), m = sqrtf(fx * fx + fz * fz);
+                if (l < 0.01f || m < 0.01f) { rx = 1; rz = 0; fx = 0; fz = 1; l = m = 1; }
+                rx /= l; rz /= l; fx /= m; fz /= m;
+                float f[9] = { rx, 0, rz,  0, 1, 0,  fx, 0, fz };
+                memcpy(g.frame, f, sizeof(f));
+            }
+            memcpy(frame, g.frame, sizeof(frame));
+            pos[0] = g.pos[0] - (kHookPoolSide * frame[0] + 1.22f * frame[6]);
+            pos[2] = g.pos[2] - (kHookPoolSide * frame[2] + 1.22f * frame[8]);
+            pos[1] = g.pos[1] + g_poolLift;     // flat pool particles at floor height lose to the floor at low camera angles
+            {   static float up[3]; up[0] = g.pos[0]; up[1] = g.pos[1] + 0.3f; up[2] = g.pos[2];   // the room at the pool spot
+                int rm = 0; __try { rm = ((int (__cdecl*)(float*))0x4A2800)(up); } __except (1) { rm = 0; }
+                if (g.n == 0) Log("gun pool: room from the body %08X, from the spot %08X", g.room, rm);
+                if (rm) g.room = (DWORD)rm; }
+            typedef int (__cdecl* Spawn_t)(int, DWORD, DWORD, DWORD, DWORD, DWORD, int, DWORD);
+            int r = ((Spawn_t)0x40E5C0)(id, g.room, (DWORD)pos, (DWORD)frame, 0, 0xFFFFFFFF, -1, 0xFFFFFFFF);
+            if (g.n < 2) Log("gun pool: pool under %.2f %.2f %.2f (spawn %d) -> %d, live effects %d", g.pos[0], g.pos[1], g.pos[2], g.n, r, *(volatile int*)0x666DF8);
+            if (g_poolTestVk) {                                  // dev: is it still alive a few seconds later?
+                static DWORD lastLog = 0;
+                if (now - lastLog > 3000) { lastLog = now; DWORD eo = ((DWORD (__cdecl*)(DWORD))0x4A8D20)((DWORD)r); Log("gun pool: effect object %08X", eo); }
+            }
+            if (++g.n <= 11) { g.due = now + 10000; ++i; }       // v1.145: every 10 s (was 20 s: the old one faded first)
+            else g = g_gunPools[--g_gunPoolN];
+        } __except (1) { Log("gun pool: spawn raised an exception - dropped"); g = g_gunPools[--g_gunPoolN]; }
+    }
+}
 static void HookFxTick()
 {
+    GunPoolTick();                                               // v1.63
     SplatTestTick();                                             // v1.45 dev
     HookAnimTick();                                              // v1.28
     if (*(volatile DWORD*)0x7E2E14) HookApproachTick();          // v1.37 diag
@@ -3652,6 +7239,63 @@ static void HookFxTick()
         }
     }
 }
+// v1.118 QK PLACEMENT HELPER (user plans to place every quick-kill blood mark himself): in photo mode, X (save camera)
+// also logs the quick kill in progress - game ms since the kill started (the clock the timed marks use), the victim's
+// current animations, and the body point under the centre of the photo camera: the victim bone nearest to the aim
+// line, the aim point in that bone's own frame and in the body's model space (the numbers a mark needs).
+static DWORD g_qkPlaceVictim = 0, g_qkPlaceStart = 0;
+static void LogQkPlacement(const float* cam, const float* fwd)
+{
+    __try {
+        DWORD pl = *(volatile DWORD*)0x6B70FC; if (!pl) return;
+        DWORD vh = *(volatile DWORD*)(pl + 0x878);
+        if (!vh) vh = g_qkPlaceVictim;
+        DWORD ent = vh ? ((DWORD (__cdecl*)(DWORD))0x4A9460)(vh) : 0;
+        if (!ent) { Log("QK PLACE: no quick-kill victim right now (start a quick kill, then photo mode + X)"); return; }
+        char key[64] = ""; DWORD rec = 0; QkKeyNow(key, sizeof(key), &rec);
+        DWORD now = MarkClock();
+        Log("QK PLACE: kill '%s', victim %08X, +%d ms since the kill started (game clock = frame %.1f at 30 fps)", key, vh,
+            vh == g_qkPlaceVictim ? (int)(now - g_qkPlaceStart) : -1, vh == g_qkPlaceVictim ? (now - g_qkPlaceStart) / 33.333f : -1.0f);
+        DWORD mesh = *(volatile DWORD*)(ent + 0x94);
+        if (mesh) {                                                         // the animation tracks playing on the victim
+            int nt = *(volatile int*)(mesh + 0x10);
+            for (int i = 0; i < nt && i < 6; ++i) {
+                DWORD tr = mesh + 0x14 + i * 0x2C; int idx = *(volatile int*)tr;
+                const char* an = (idx >= 0 && idx < 0xC80) ? (const char*)(0xC9C988 + idx * 0x24) : "?";
+                Log("QK PLACE:   anim %d '%.24s' track %08X %08X %08X %08X %08X %08X", i, an, *(volatile DWORD*)(tr + 4),
+                    *(volatile DWORD*)(tr + 8), *(volatile DWORD*)(tr + 0xC), *(volatile DWORD*)(tr + 0x10), *(volatile DWORD*)(tr + 0x14), *(volatile DWORD*)(tr + 0x18));
+            }
+            ((void (__cdecl*)(DWORD))0x529800)(mesh);
+            DWORD skel = *(volatile DWORD*)(mesh + 0x474), mats = *(volatile DWORD*)(mesh + 8);
+            if (!skel || !mats) return;
+            int n = *(volatile int*)(skel + 0x48) + *(volatile int*)(skel + 0x4C);
+            DWORD recs = *(volatile DWORD*)(skel + 0x50);
+            volatile float* R = (volatile float*)(ent + 0x28);
+            float E[3] = { *(volatile float*)(ent + 0x1C), *(volatile float*)(ent + 0x20), *(volatile float*)(ent + 0x24) };
+            int best = -1; float bestD = 1e9f, bestT = 0, bw[3] = { 0, 0, 0 };
+            for (int i = 0; i < n && i < 80 && recs; ++i) {
+                volatile float* m = (volatile float*)(mats + 0x30 * i);
+                float w[3];
+                for (int k = 0; k < 3; ++k) w[k] = m[9] * R[k] + m[10] * R[3 + k] + m[11] * R[6 + k] + E[k];
+                float t = (w[0] - cam[0]) * fwd[0] + (w[1] - cam[1]) * fwd[1] + (w[2] - cam[2]) * fwd[2];
+                if (t <= 0) continue;
+                float c[3] = { cam[0] + fwd[0] * t - w[0], cam[1] + fwd[1] * t - w[1], cam[2] + fwd[2] * t - w[2] };
+                float dd = sqrtf(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+                if (dd < bestD) { bestD = dd; best = i; bestT = t; for (int k = 0; k < 3; ++k) bw[k] = w[k]; }
+            }
+            if (best < 0) { Log("QK PLACE: no victim bone in front of the camera"); return; }
+            float aim[3] = { cam[0] + fwd[0] * bestT, cam[1] + fwd[1] * bestT, cam[2] + fwd[2] * bestT };
+            float rel[3] = { aim[0] - E[0], aim[1] - E[1], aim[2] - E[2] }, ms[3];
+            for (int k = 0; k < 3; ++k) ms[k] = rel[0] * R[3 * k] + rel[1] * R[3 * k + 1] + rel[2] * R[3 * k + 2];   // world -> model (R transposed)
+            volatile float* m = (volatile float*)(mats + 0x30 * best);
+            float bm[3] = { ms[0] - m[9], ms[1] - m[10], ms[2] - m[11] }, bl[3];
+            for (int k = 0; k < 3; ++k) bl[k] = bm[0] * m[3 * k] + bm[1] * m[3 * k + 1] + bm[2] * m[3 * k + 2];
+            Log("QK PLACE: aim nearest bone '%.20s' (%.1f cm off the aim line, %.2f m from the camera); aim point in the "
+                "bone's frame %.3f %.3f %.3f, in model space %.3f %.3f %.3f, world %.3f %.3f %.3f",
+                (const char*)(recs + 0x88 * best + 0x6C), bestD * 100.0f, bestT, bl[0], bl[1], bl[2], ms[0], ms[1], ms[2], aim[0], aim[1], aim[2]);
+        }
+    } __except (1) { Log("QK PLACE: failed"); }
+}
 // every frame: a melee-item quick kill STARTS when [0x7D112C] (its env-kill group) is set with a new victim in the
 // Punisher's quick-kill victim handle (+0x878). The hit times are frames from the start of the animation.
 static void PropStartPoll()
@@ -3663,6 +7307,7 @@ static void PropStartPoll()
         DWORD p = *(volatile DWORD*)0x6B70FC;
         if (p) { v = *(volatile DWORD*)(p + 0x878); ph = *(volatile DWORD*)(p + 0x14); }
     } __except (1) { return; }
+    if (v && v != g_qkPlaceVictim) { g_qkPlaceVictim = v; g_qkPlaceStart = MarkClock(); }   // v1.118: placement helper
     if (g == g_propLastG && v == g_propLastV) return;
     g_propLastG = g; g_propLastV = v;
     if (!v || v == ph || v == g_propDoneV) return;
@@ -3687,7 +7332,7 @@ static void PropStartPoll()
     float jx = g_goreVary ? Jit(0.015f) : 0, jy = g_goreVary ? Jit(0.015f) : 0;
     DWORD now = GetTickCount();
     for (const WMark& m : k->m)
-        if (m.size > 0 && g_schedN < 48) g_sched[g_schedN++] = { now + (DWORD)m.ms, v, m, jx, jy, k->name };
+        if (m.size > 0 && g_schedN < 48) g_sched[g_schedN++] = { MarkClock() + (DWORD)m.ms, v, m, jx, jy, k->name };
     g_propDoneV = v;
 }
 // at grab-finish (Stub_QkDecal; for prop kills that is the END of the animation): if the start was missed, paint now
@@ -3705,7 +7350,7 @@ static bool PropKillCheck(DWORD victim)
         float jx = g_goreVary ? Jit(0.015f) : 0, jy = g_goreVary ? Jit(0.015f) : 0;
         DWORD now = GetTickCount();
         for (const WMark& m : k->m)
-            if (m.size > 0 && g_schedN < 48) g_sched[g_schedN++] = { now, handle, m, jx, jy, k->name };
+            if (m.size > 0 && g_schedN < 48) g_sched[g_schedN++] = { MarkClock(), handle, m, jx, jy, k->name };
         g_propDoneV = handle;
     }
     return true;
@@ -3811,6 +7456,7 @@ static void PatchJmpOrCall(DWORD at, BYTE op, void* to, int total)   // op E8 / 
 // picks a seen one anyway (slot 0 / 1 alternating). Unseen ones still come first; the save / gallery is not touched; the
 // gang check of the play path (0x4D0ACB) still applies (a Gnucci flashback needs a Gnucci thug).
 int g_alwaysFlashbacks = 0;
+static int g_betaInterrog = 0;           // v1.69: [Beta] Interrogation2004 (code at Hook_IntBreak)
 static volatile int g_fbToggle = 0;
 static DWORD kFbLoopTop = 0x4D09B0, kFbNone = 0x4D09CA, kFbPlay = 0x4D0ACB;
 __declspec(naked) static void FbLoopStub()
@@ -3838,6 +7484,42 @@ __declspec(naked) static void FbLoopStub()
 static void InstallAlwaysFlashbacks(const char* ini)
 {
     g_alwaysFlashbacks = GetPrivateProfileIntA("Beta", "AlwaysFlashbacks", 0, ini) ? 1 : 0;
+    g_betaInterrog = GetPrivateProfileIntA("Beta", "Interrogation2004", 0, ini) ? 1 : 0;   // v1.69
+    g_reticle2004 = GetPrivateProfileIntA("Beta", "Reticle2004", 0, ini) ? 1 : 0;          // v1.77
+    g_psBeta = GetPrivateProfileIntA("Beta", "PistolSlaughter2004", 0, ini) ? 1 : 0;
+#ifdef EC_RELEASE
+    g_psBeta = 0;   // release 0.4.0: not in this release
+#endif        // v1.82
+    g_psLookMode = GetPrivateProfileIntA("Beta", "PistolSlaughterLook", 0, ini) ? 1 : 0;    // v1.84
+    g_psRetMode = GetPrivateProfileIntA("Beta", "PistolSlaughterReticle", 0, ini) ? 1 : 0;  // v1.85
+    g_psNoPick = GetPrivateProfileIntA("Developer", "PistolSlaughterNoPick", 0, ini) ? 1 : 0; // v1.86 dev
+    g_psIdleRing = GetPrivateProfileIntA("Beta", "PistolSlaughterIdleRing", 0, ini) ? 1 : 0;  // v1.87
+    g_psStraight = GetPrivateProfileIntA("Beta", "PistolSlaughterStraightArms", 1, ini) ? 1 : 0;  // v1.88
+    g_psMusic = GetPrivateProfileIntA("Beta", "PistolSlaughterMusic", 1, ini) ? 1 : 0;      // v1.89
+    g_psCross = GetPrivateProfileIntA("Beta", "PistolSlaughterCrossAim", 1, ini) ? 1 : 0;   // v1.90
+    g_psNormalQK = GetPrivateProfileIntA("Beta", "PistolSlaughterNormalQK", 1, ini) ? 1 : 0; // v1.91
+    g_psRecoil = GetPrivateProfileIntA("Beta", "PistolSlaughterRecoil", 1, ini) ? 1 : 0;    // v1.89
+    g_psArrows = GetPrivateProfileIntA("Beta", "PistolSlaughterArrows", 1, ini) ? 1 : 0;    // v1.89
+    g_psSideLim = (float)GetPrivateProfileIntA("Beta", "PistolSlaughterArmReach", 120, ini);  // v1.97
+    if (g_psSideLim < 60.0f) g_psSideLim = 60.0f; if (g_psSideLim > 150.0f) g_psSideLim = 150.0f;
+    g_psTrans = GetPrivateProfileIntA("Beta", "PistolSlaughterTransitions", 1, ini) ? 1 : 0;  // v1.97
+    g_psFlinchOn = GetPrivateProfileIntA("Beta", "PistolSlaughterFlinch", 1, ini) ? 1 : 0;    // v1.98
+    g_psFlash = GetPrivateProfileIntA("Beta", "PistolSlaughterStartFlash", 0, ini) ? 1 : 0;  // v1.100
+    g_psTgtBtn = GetPrivateProfileIntA("Beta", "PistolSlaughterTargetButtons", 1, ini) ? 1 : 0;   // v1.98
+    g_psCam = GetPrivateProfileIntA("Beta", "PistolSlaughterCamera", 1, ini) ? 1 : 0;        // v1.98
+    g_psHideOnFrank = GetPrivateProfileIntA("Beta", "PistolSlaughterHideMarksOnFrank", 1, ini) ? 1 : 0;   // v1.97
+    g_psFireGap = GetPrivateProfileIntA("Beta", "PistolSlaughterFireGap", 450, ini);         // v1.89
+    if (g_psFireGap < 0) g_psFireGap = 0; if (g_psFireGap > 3000) g_psFireGap = 3000;
+    g_retHybrid = GetPrivateProfileIntA("Beta", "Reticle2004BarLook", 3, ini);   // v1.108: new key (old Reticle2004Hybrid=1 lines would keep the old look)
+    if (g_retHybrid < 0 || g_retHybrid > 4) g_retHybrid = 3;   // v1.89 / v1.93 / v1.108 / v1.120 (3 = ring + dot, 4 = shotgun picture)
+    { char sb[32]; GetPrivateProfileStringA("Beta", "Reticle2004TickLength", "1.4", sb, sizeof(sb), ini);   // v1.96
+      g_retTickLen = (float)atof(sb); if (g_retTickLen < 0.5f) g_retTickLen = 0.5f; if (g_retTickLen > 3.0f) g_retTickLen = 3.0f; }
+    { char sb[32]; GetPrivateProfileStringA("Beta", "Reticle2004TickOut", "6", sb, sizeof(sb), ini);   // v1.110
+      g_retTickOut = (float)atof(sb); if (g_retTickOut < 0) g_retTickOut = 0; if (g_retTickOut > 16) g_retTickOut = 16; }
+    { char sb[32]; GetPrivateProfileStringA("Beta", "Reticle2004RingSize", "1.0", sb, sizeof(sb), ini);
+      g_retHybridScale = (float)atof(sb); if (g_retHybridScale < 0.25f) g_retHybridScale = 0.25f; if (g_retHybridScale > 4.0f) g_retHybridScale = 4.0f; }
+    { char sb[32]; GetPrivateProfileStringA("Beta", "Reticle2004RingBrightness", "1.0", sb, sizeof(sb), ini);   // v1.125
+      g_retRingBright = (float)atof(sb); if (g_retRingBright < 0.2f) g_retRingBright = 0.2f; if (g_retRingBright > 4.0f) g_retRingBright = 4.0f; }
     static const BYTE orig[9] = { 0x41, 0x83, 0xC0, 0x04, 0x83, 0xF9, 0x02, 0x7C, 0xE6 };
     static const BYTE play[6] = { 0x0F, 0x84, 0x0A, 0x01, 0x00, 0x00 };
     if (memcmp((void*)0x4D09C1, orig, 9) == 0 && memcmp((void*)0x4D09BB, play, 6) == 0) {
@@ -3859,6 +7541,9 @@ static void InstallAlwaysFlashbacks(const char* ini)
 // [Costume] PcSkin: 0 = the game's choice, 1 = none, 2 = GS, 3 = 1990 (EB), 4 = WM -> [0x667618] + 0x278 (the exe's
 // "Unlock Skin" value: 1 GS / 2 EB / 3 WM, read at level load 0x49437F; only the T-shirt model wears it).
 int g_outfit = 0, g_pcSkin = 0;
+// v1.118 (user, Nov 22 approval): [Costume] PrisonJungleOwn 1 = prison and jungle levels keep their own outfit and
+// textures (no Outfit override, no costume pictures); 0 = they get the picked outfit / costume like every level.
+int g_pjOwn = 1;
 static volatile int g_outfitLevel = -1, g_outfitUsed = -1;
 static void PcSkinTick()   // every 1.5 s: the exe's skin value, read when a level loads
 {
@@ -3872,11 +7557,14 @@ static void PcSkinTick()   // every 1.5 s: the exe's skin value, read when a lev
     } __except (1) {}
 }
 
+static volatile LONG g_outfitMissing = 0;   // v1.167: 1 = the picked outfit's files are not installed (menu hint)
 static int __cdecl OutfitPick(int lvl)
 {
+    InterlockedIncrement(&g_playerLoads);   // v1.165: a level / checkpoint load (photo mode ends)
     PcSkinTick();   // also here: the pad tick (every 1.5 s) only runs with a controller
     int use = lvl;
     if (g_outfit == 1) use = 3; else if (g_outfit == 2) use = 2;
+    if (g_pjOwn && (lvl == 0 || lvl == 1)) use = lvl;   // v1.118: prison / jungle keep their own
     if (use < 0 || use > 3) use = 3;
     if (use != lvl && (use == 2 || use == 3)) {
         const char* bank = use == 2 ? "ec_outfit_tshirt.peg" : "ec_outfit_trench.peg";
@@ -3900,7 +7588,9 @@ static int __cdecl OutfitPick(int lvl)
         // model (0x528D60 = 0) and 0x528BC0 writes its anim set into model+0x54. The part always adds the model files and
         // the texture bank together, and mini.vpp banks are in the bank table at level load (v1.17), so: no bank = no
         // model -> keep the level's own outfit.
-        if (bankIdx(use == 2 ? "ec_outfit_tshirt" : "ec_outfit_trench") < 0) {
+        bool miss = bankIdx(use == 2 ? "ec_outfit_tshirt" : "ec_outfit_trench") < 0;
+        InterlockedExchange(&g_outfitMissing, miss ? 1 : 0);
+        if (miss) {
             static int warned = 0;
             if (warned++ < 3) Log("outfit: %s is not installed (installer part 'outfits' missing) - keeping the level's own outfit", bank);
             use = lvl;
@@ -4051,6 +7741,7 @@ static char g_costumeTestFrom[48] = "", g_costumeTestTo[32] = "";   // [Develope
 static int g_costumeMaxSize = 4096;
 int g_costumeSkulls = 1;   // v1.19: [Costume] Skulls 1 = the in-game skulls follow the picked costume (its skull01 / skull_orng /
                            // meters_skull .dds), 0 = keep what Apply wrote
+int g_costumeHudSkull = 1; // v1.139: [Costume] HudSkull 0 = the health-bar skull (meters_skull, also the score skull) stays the game's
 static bool DdsLoad(const char* path, CostumeTex& t); static bool DdsParse(const std::vector<BYTE>& b, const char* path, CostumeTex& t);
 #include "ec_costume_lib.h"   // v1.58: the Costume Launcher's library, read directly
 static std::vector<std::pair<std::string, LibSrc>> g_libNow;   // v1.58: texture sources of the current choice (kit + Mix parts)
@@ -4071,7 +7762,9 @@ static bool CostumeKey(const char* nm, char* key)          // slot name -> "pun_
     if (!strncmp(s, "punps2_trench", 13) && two(s + 13) && !strcmp(s + 15, ".tga")) { memcpy(key, s, 15); key[15] = 0; return true; }
     if (g_costumeSkulls) {                                   // v1.19: in-game skulls
         static const char* sk[4] = { "skull01_worn", "skull01", "skull_orng", "meters_skull" };
-        for (const char* k : sk) { size_t l = strlen(k); if (!strncmp(s, k, l) && !strcmp(s + l, ".tga")) { strcpy(key, k); return true; } }
+        for (const char* k : sk) {
+            if (!g_costumeHudSkull && !strcmp(k, "meters_skull")) continue;   // v1.139: keep the game's health-bar skull
+            size_t l = strlen(k); if (!strncmp(s, k, l) && !strcmp(s + l, ".tga")) { strcpy(key, k); return true; } }
     }
     // PC skins: pun_gstshirt_NN_x.tga etc.
     if (!strncmp(s, "pun_", 4) && !strncmp(s + 6, "tshirt_", 7) && two(s + 13) && !strcmp(s + 15, "_x.tga")) {
@@ -4313,7 +8006,10 @@ static char __cdecl Hook_UploadSlot(int slot)
     if (g_costumeSel > 0 && slot > 0) {
         const char* nm = nullptr; __try { nm = *(const char**)(0x83C3D0 + slot * 0x2C); } __except (1) {}
         char key[32];
-        if (nm && CostumeKey(nm, key)) {
+        // v1.118: prison / jungle keep the level's own outfit. v1.126: but never skip skull01_worn - it is our own
+        // slot (no game picture behind it), so a skipped upload = a white square on the enemy / hotspot skulls
+        bool pj = g_pjOwn && (g_outfitLevel == 0 || g_outfitLevel == 1);
+        if (nm && CostumeKey(nm, key) && (!pj || !_stricmp(key, "skull01_worn"))) {
             if (!logged) { logged = GetCurrentThreadId(); Log("costume: first costume upload on thread %lu (%s)", logged, nm); }
             CostumeTex* t = CostumeFor(key);
             if (t && CostumeInstall(slot, *t)) return 1;
@@ -4355,7 +8051,7 @@ static std::string MixNames(std::string* skull, std::string* shirt)
 }
 static void MixFromNames(const std::string& parts, const std::string& skull, const std::string& shirt)
 {
-    MixReset();
+    int keepCoat = g_mixCoat; MixReset(); g_mixCoat = keepCoat;   // v1.157: kept across a reload
     size_t i = 0;
     while (i < parts.size()) {
         size_t bar = parts.find('|', i); std::string one = parts.substr(i, bar == std::string::npos ? std::string::npos : bar - i);
@@ -4458,12 +8154,14 @@ static void CostumeKeyTick()      // every frame (draw hook): main thread
     }
     was = k;
 }
+static int CoatLenFix(int v) { return v == 1 || v == 2 ? 3 : (v >= 0 && v <= 4 ? v : 0); }   // v1.163 (see g_coatLen)
 static void InstallCostumeLoader(const char* ini)
 {
     GetPrivateProfileStringA("Costume", "Costume", "", g_costumeWanted, sizeof(g_costumeWanted), ini);
     for (char* c = g_costumeWanted; *c; ++c) if (*c == ';') { *c = 0; break; }
     { size_t l = strlen(g_costumeWanted); while (l && (g_costumeWanted[l - 1] == ' ' || g_costumeWanted[l - 1] == '\t')) g_costumeWanted[--l] = 0; }
     g_costumeSkulls = GetPrivateProfileIntA("Costume", "Skulls", 1, ini) ? 1 : 0;   // v1.19
+    g_costumeHudSkull = GetPrivateProfileIntA("Costume", "HudSkull", 1, ini) ? 1 : 0;   // v1.139
     g_costumeMaxSize = GetPrivateProfileIntA("Costume", "MaxSize", 4096, ini); if (g_costumeMaxSize < 256) g_costumeMaxSize = 256; if (g_costumeMaxSize > 8192) g_costumeMaxSize = 8192;
     char tst[96] = ""; GetPrivateProfileStringA("Developer", "CostumeTest", "", tst, sizeof(tst), ini);
     if (char* gt = strchr(tst, '>')) {
@@ -4488,6 +8186,7 @@ static void InstallCostumeLoader(const char* ini)
         GetPrivateProfileStringA("Costume", "MixSkull", "", ms, sizeof(ms), ini);
         GetPrivateProfileStringA("Costume", "MixShirt", "", mh, sizeof(mh), ini);
         MixFromNames(mp, ms, mh); LibRefresh();
+        g_mixCoat = GetPrivateProfileIntA("Costume", "MixCoatLength", 0, ini); if (g_mixCoat < 0 || g_mixCoat > 5) g_mixCoat = 0; if (g_mixCoat > 0) g_mixCoat = CoatLenFix(g_mixCoat - 1) + 1;   // v1.163   // v1.157
         if (MixChanged()) Log("costume: Mix parts - %d change(s) on top of the kit", MixChanged());
     }
     static const BYTE pro[11] = { 0x83, 0xEC, 0x34, 0x53, 0x8B, 0x5C, 0x24, 0x3C, 0x55, 0x56, 0x57 };
@@ -4536,8 +8235,129 @@ __declspec(naked) static void CutCoatStub()   // at 0x493C97: ecx = player +0x30
         jmp  dword ptr [kCutSkip]
     }
 }
+// v1.155 (user, Dec 6: "a shorter leather jacket"): [Costume] CoatLength 0 Retail, 1 Mid-thigh, 2 Jacket, 3 Short jacket.
+// The coat is ONE model, punisher_trenchcoat.rxc, the same bytes in all 59 coat levels (360656 bytes). The mesh
+// parser 0x5305C0(a1, header, model, data, size) is called from 0x528A3D with the raw file data, before anything is
+// built from it. When the data is that exact file (size + FNV-1a), the skirt (291 vertices below the waist seam 1.17 m
+// weighted to coat-tail bones; list in coat_length_data.h) is pulled up towards the waist and its width follows the
+// coat's own flare, and the skirt strips' "ankle" coat bones become their "knee" parents (a shortened skirt would sit
+// ABOVE the ankle pivots and swing the wrong way). Vertex = 44 bytes, position at +0. From the next level load.
+#include "coat_length_data.h"
+// v1.156 (Deck test of 1.155: nothing changed): the coat model is often loaded ONCE (mini.vpp outfit files at game start,
+// or a level that keeps it), so a change in the menu never reached it. Now every parse of the coat file is remembered
+// (model + its data) and the original skirt is saved; a change re-writes the data in place (the game reads the strip
+// palettes from it) and copies the vertex block into each mesh piece's vertex buffer again (piece table [model+0x75C+0x68],
+// stride 0x94, count [+0x3C]; piece = [+0x84]: +0x20 VB, +0x38 bytes, +0x40 source, filled at 0x530523).
+int g_coatLen = 0;                // the default (Punisher's costume -> Coat length)
+// v1.163 (user, Dec 7 coat test: keep only Retail, Short jacket renamed "Jacket", 2004 Beta): the numbers stay (0 Retail,
+// 3 Jacket, 4 2004 Beta) so saved kits / ini still read; old 1 Mid-thigh / 2 Jacket become 3, the menus skip 1 and 2.
+// (CoatLenFix is defined earlier - the Mix parts ini load uses it too)
+// v1.157 (user: "only certain costumes with different coat lengths"): Mix parts "Coat length" (g_mixCoat) > the picked
+// kit's own "coat_length" > the default above
+static int CoatLenNow()
+{
+    if (g_mixCoat > 0 && g_mixCoat <= 5) return CoatLenFix(g_mixCoat - 1);
+    if (const LibKit* k = LibKitOf(g_costumeSel)) if (k->coatLen >= 0) return CoatLenFix(k->coatLen);
+    return CoatLenFix(g_coatLen);
+}
+static int   g_coatApplied = -1;
+static float g_coatOrigV[sizeof(kCoatSkirtV) / sizeof(kCoatSkirtV[0])][3];
+static BYTE  g_coatOrigPal[sizeof(kCoatPalAll) / sizeof(kCoatPalAll[0])];
+static bool  g_coatHaveOrig = false;
+static struct { BYTE* data; BYTE* model; } g_coatInst[8]; static int g_coatInstN = 0;
+static const char* kCoatLenName[5] = { "Retail", "Jacket", "Jacket", "Jacket", "2004 Beta (long)" };   // v1.163
+static void CoatShorten(BYTE* d, int sel)   // d = the coat file with the ORIGINAL skirt in place
+{
+    // v1.158 (user): 4 = the 2004 beta length (Nizzi sheet / 2004 trailer: hem ~1/3 lower, ~0.21 m; notes\BETA_ALPHA_COSTUME_NOTES.md).
+    // Longer = the ankle coat bones still carry the hem (no bone swap), the flare goes on a little
+    static const float hem[5] = { 0.f, 0.72f, 0.88f, 0.97f, 0.21f };
+    if (sel <= 0 || sel > 4) return;
+    const float W = 1.17f, H0 = 0.447f, f = (W - hem[sel]) / (W - H0);
+    // v1.159 (user, Deck: the short lengths "puff out", wanted straight): for the short ones every coat-tail bone becomes
+    // the pelvis - no cloth swing that was made for a long skirt (pelvis, not spine: the hem sits on the hips and
+    // follows them; it also keeps the folded-away vertices with their cut-row vertex)
+    const bool shortLen = sel <= 3;
+    // v1.160 (user: "shorten it from the bottom up"): the short lengths are CUT - above the cut row the coat is the
+    // retail coat; each skirt vertex below it moves onto its cut-row vertex (tables in coat_length_data.h), so the
+    // triangles below collapse to nothing. No squeezed hem band, no flare change.
+    if (shortLen) {
+        const CoatCutPair* pr = sel == 1 ? kCoatCut1 : sel == 2 ? kCoatCut2 : kCoatCut3;
+        size_t n = sel == 1 ? _countof(kCoatCut1) : sel == 2 ? _countof(kCoatCut2) : _countof(kCoatCut3);
+        for (size_t i = 0; i < n; ++i) memcpy(d + kCoatVOff + 44 * pr[i].v, d + kCoatVOff + 44 * pr[i].to, 12);
+        for (auto& e : kCoatPalAll) if (d[e.off] == e.from) d[e.off] = 1;   // 1 = pnsh-pelvis
+        return;
+    }
+    const float sx = 0.111f, sz = 0.104f;
+    for (unsigned short v : kCoatSkirtV) {
+        float* p = (float*)(d + kCoatVOff + 44 * v);
+        float t = W - p[1]; if (t <= 0) continue;
+        float t2 = t * f;
+        float rx = (0.24f + sx * t2) / (0.24f + 0.111f * t);
+        float zc = 0.045f - 0.035f * t / 0.72f, zc2 = 0.045f - 0.035f * t2 / 0.72f;
+        float rz = (0.175f + sz * t2) / (0.175f + 0.104f * t);
+        p[0] *= rx; p[1] = W - t2; p[2] = zc2 + (p[2] - zc) * rz;
+    }
+}
+static void CoatRestore(BYTE* d)
+{
+    if (!g_coatHaveOrig) return;
+    for (size_t i = 0; i < sizeof(kCoatSkirtV) / sizeof(kCoatSkirtV[0]); ++i) memcpy(d + kCoatVOff + 44 * kCoatSkirtV[i], g_coatOrigV[i], 12);
+    for (size_t i = 0; i < sizeof(kCoatPalAll) / sizeof(kCoatPalAll[0]); ++i) d[kCoatPalAll[i].off] = g_coatOrigPal[i];
+}
+static int __cdecl Hook_MeshParse(int a1, void* hdr, void* model, BYTE* data, int size)
+{
+    if (data && size == (int)kCoatRxcSize) {
+        __try {
+            if (*(DWORD*)data == 0x87128713) {
+                DWORD h = 0x811C9DC5; for (int i = 0; i < size; ++i) h = (h ^ data[i]) * 0x01000193;
+                if (h == kCoatRxcFnv) {
+                    if (!g_coatHaveOrig) {
+                        for (size_t i = 0; i < sizeof(kCoatSkirtV) / sizeof(kCoatSkirtV[0]); ++i) memcpy(g_coatOrigV[i], data + kCoatVOff + 44 * kCoatSkirtV[i], 12);
+                        for (size_t i = 0; i < sizeof(kCoatPalAll) / sizeof(kCoatPalAll[0]); ++i) g_coatOrigPal[i] = data[kCoatPalAll[i].off];
+                        g_coatHaveOrig = true;
+                    }
+                    int k = 0; while (k < g_coatInstN && g_coatInst[k].model != (BYTE*)model) ++k;
+                    if (k == g_coatInstN) { if (g_coatInstN < 8) ++g_coatInstN; else k = 7; }
+                    g_coatInst[k].data = data; g_coatInst[k].model = (BYTE*)model;
+                    CoatShorten(data, CoatLenNow());
+                    Log("coat length: coat model loaded (%p) - %s", model, kCoatLenName[CoatLenNow()]);
+                } else { static int n = 0; if (n++ < 3) Log("coat length: a coat-sized model with other bytes (fnv %08X) - left alone", h); }
+            }
+        } __except (1) { Log("coat length: failed - model left as it was"); }
+    }
+    int r = ((int (__cdecl*)(int, void*, void*, BYTE*, int))0x5305C0)(a1, hdr, model, data, size);
+    g_coatApplied = CoatLenNow();
+    return r;
+}
+// every pad update (game thread): the menu changed the length -> re-write every loaded coat model
+static void CoatLiveTick()
+{
+    int want = CoatLenNow();
+    if (want == g_coatApplied || !g_coatInstN) { g_coatApplied = want; return; }
+    g_coatApplied = want;
+    int ok = 0, vbs = 0;
+    for (int k = 0; k < g_coatInstN; ++k) {
+        BYTE* d = g_coatInst[k].data; BYTE* m = g_coatInst[k].model;
+        __try {
+            if (!(*(volatile DWORD*)(m + 0x44) & 1) || *(BYTE**)(m + 0x75C + 0x48) != d || *(DWORD*)d != 0x87128713) continue;   // slot reused / freed
+            CoatRestore(d); CoatShorten(d, want); ++ok;
+            BYTE* hdr = m + 0x75C; int n = *(int*)(hdr + 0x3C); BYTE* arr = *(BYTE**)(hdr + 0x68);
+            for (int i = 0; i < n && i < 64; ++i) {
+                BYTE* piece = *(BYTE**)(arr + i * 0x94 + 0x84); if (!piece) continue;
+                void** vb = *(void***)(piece + 0x20); DWORD bytes = *(DWORD*)(piece + 0x38); BYTE* src = *(BYTE**)(piece + 0x40);
+                if (!vb || !src || src < d || src + bytes > d + kCoatRxcSize) continue;
+                BYTE* p = nullptr;
+                typedef HRESULT (__stdcall* Lock_t)(void*, UINT, UINT, BYTE**, DWORD); typedef HRESULT (__stdcall* Unlock_t)(void*);
+                void** vt = *(void***)vb;
+                if (((Lock_t)vt[11])(vb, 0, bytes, &p, 0) >= 0 && p) { memcpy(p, src, bytes); ((Unlock_t)vt[12])(vb); ++vbs; }
+            }
+        } __except (1) { Log("coat length: live change failed on model %p", m); }
+    }
+    Log("coat length: %s - %d coat model(s), %d vertex buffer(s) re-written", kCoatLenName[want], ok, vbs);
+}
 static void InstallOutfit()
 {
+    PatchCall(0x528A3D, (void*)Hook_MeshParse, 0x5305C0);   // v1.155: [Costume] CoatLength
     InstallOutfitGrip();   // v1.11
     static const BYTE cc[8] = { 0x3B, 0x0D, 0xFC, 0xF7, 0x7C, 0x00, 0x75, 0x48 };   // v1.22: cutscene coat cloth
     if (!memcmp((void*)0x493C97, cc, 8)) {
@@ -4653,6 +8473,239 @@ static void __cdecl WorldInit()   // the pool is rebuilt (level load): apply the
     g_worldCapLive = cap; g_worldCapLess3 = cap - 3;
     Log("limits: floor / wall decal pool rebuilt with %d slots (keep blood on); body decal arena resets so far: %d, decal buffers released: %d", cap, g_arenaResets, g_vbReleased);
 }
+// ---- v1.65: LIMIT MONITOR ([Developer] LimitMonitor=1, default on in test builds). Reads the game's own counters
+// once a second (no game change) and logs the highest each limit reached: a summary every 5 minutes and at every level
+// load (= the end of the last level), plus one line the moment a pool is full (at most one per pool per 10 s).
+// Addresses: notes\RESEARCH_LIMITS.md 3.1 / 3.2, notes\RAGDOLL_RESEARCH_2026-11-24.md.
+static int g_limitMon = 1;
+static int g_limitMin = 5;            // [Developer] LimitSummaryMinutes
+struct LimitStat { const char* name; int peak, full; DWORD lastFull; int now; };
+enum { LM_EFFECT, LM_PHYS, LM_CORPSE, LM_ITEM, LM_RAGDOLL, LM_NORAG, LM_DROPS, LM_GIBS, LM_WORLD, LM_BODYREC, LM_ARENA, LM_LEVEL, LM_N };
+static LimitStat g_lim[LM_N] = {
+    { "live effects" }, { "physics pieces (Colliding_mesh)" }, { "corpses" }, { "items" }, { "ragdolls" },
+    { "bodies left without a ragdoll" }, { "blood drop makers" }, { "gib pops at once" }, { "floor / wall marks" },
+    { "body mark records" }, { "body mark memory KB" }, { "level memory KB" } };
+static int g_limCap[LM_N];
+static DWORD g_limSince = 0, g_limLastSum = 0, g_limLastTick = 0;
+static int ImmCap(DWORD a, int dflt) { __try { int v = *(volatile BYTE*)a; return v > 0 ? v : dflt; } __except (1) { return dflt; } }
+static int LimitUsed(int i, int* cap)
+{
+    switch (i) {
+    case LM_EFFECT:  *cap = ImmCap(0x4AD8F1, 64); return *(volatile int*)0x666DF8;
+    case LM_PHYS:    *cap = ImmCap(0x4AD7DF, 50); return *(volatile int*)0x628598;
+    case LM_CORPSE:  *cap = ImmCap(0x4AD6BC, 64); return *(volatile int*)0x641FB8;
+    case LM_ITEM:    *cap = ImmCap(0x4AD786, 96); return *(volatile int*)0x6512D8;
+    case LM_RAGDOLL: { *cap = 3; int n = 0; for (int s = 0; s < 3; ++s) if (*(volatile DWORD*)(0x10FE938 + s * 0x730)) ++n; return n; }
+    case LM_NORAG: {     // corpses in use (vtable 0x5FF528) flagged "missed a ragdoll slot" (+0x664 bit 0x80000)
+        *cap = 0; int n = 0;
+        for (int c = 0; c < 64; ++c) { DWORD p = 0x6285A0 + c * 0x668; if (*(volatile DWORD*)p == 0x5FF528 && (*(volatile DWORD*)(p + 0x664) & 0x80000)) ++n; }
+        return n; }
+    case LM_DROPS:   *cap = ImmCap(0x41F615, 10); return *(volatile int*)0x6D89A8;
+    case LM_GIBS:    *cap = ImmCap(0x411992, 4);  return *(volatile int*)0x6B6A60;
+    case LM_WORLD:   *cap = g_worldCapLive;       return *(volatile int*)0x68AA30;
+    case LM_BODYREC: *cap = 1024; return 1024 - FreeDecalRecords();
+    case LM_ARENA:   *cap = (int)(ArenaLimit() / 1024); return (int)(ArenaUsed() / 1024);
+    case LM_LEVEL: {
+        DWORD size = g_levelPoolMB > 0 && (DWORD)g_levelPoolMB * 0x100000 > 0x2080000 ? (DWORD)g_levelPoolMB * 0x100000 : 0x2080000;
+        DWORD bottom = *(volatile DWORD*)0x676AAC, top = *(volatile DWORD*)0x676AB0;
+        *cap = (int)(size / 1024);
+        if (!*(volatile DWORD*)0x676AA8 || top >= size || bottom > top) return 0;
+        return (int)((bottom + (size - 1 - top)) / 1024); }
+    }
+    *cap = 0; return 0;
+}
+// ---- v1.74 (user, Nov 25: "a dream would be ... not have anything disappear while in that level section"): count
+// every way gore disappears early. Splats: 0x40BB00 asks 0x40B910 for a splat; with the free list [0x6968A8] empty it
+// REUSES the oldest. Splat groups: 0x40B770 with the free group list [0x6968A4] empty steals a group (approx.).
+// Floor / wall marks: the pool-full removal call 0x40B08E (0x40A100, ESI / EAX = the mark). Gib pieces: spawns that
+// return 0 (physics pool full) and pieces that vanish before their lifetime (tracked by handle).
+static volatile LONG g_lostSplats = 0, g_lostGroups = 0, g_lostMarks = 0, g_lostPieces = 0;
+static DWORD g_fnSplatGet = 0x40B910, g_fnGroupGet = 0x40B770, g_fnMarkRemove = 0x40A100;
+static __declspec(naked) void Hook_SplatGet()
+{
+    __asm {
+        cmp  dword ptr ds:[0x6968A8], 0
+        jne  go
+        lock inc dword ptr [g_lostSplats]
+    go:
+        jmp  dword ptr [g_fnSplatGet]
+    }
+}
+static __declspec(naked) void Hook_GroupGet()
+{
+    __asm {
+        cmp  dword ptr ds:[0x6968A4], 0
+        jne  go
+        lock inc dword ptr [g_lostGroups]
+    go:
+        jmp  dword ptr [g_fnGroupGet]
+    }
+}
+static __declspec(naked) void Hook_MarkFullRemove()
+{
+    __asm {
+        lock inc dword ptr [g_lostMarks]
+        jmp  dword ptr [g_fnMarkRemove]
+    }
+}
+// ---- v1.75 (chaos test Nov 25: 4 min = ~480 gib pieces, the Colliding_mesh pool of 50 was full from minute 1 and
+// 410 pieces were never spawned; pieces lying in view never expire). [Gore] PhysicsPieces (default 120, max 127 = the
+// imm8 of the full check `cmp [0x628598], 0x32` at 0x4AD7D9 / imm 0x4AD7DF; 0 or 50 = retail).
+// Pool object 0x6211E0: 50 items of 0x250, header +0x73A0 free head (0x628580), +0x73AC free count, +0x73B4 peak,
+// +0x73B8 used; alloc 0x4A9AF0 / free 0x4A9B50 (no range checks inside). Extra items (our memory) are pushed onto the
+// free list once the game built it; the delete dispatcher 0x4AB579 only frees items inside 0x6211E0..0x628580, so its
+// type-1 branch (0x4AB579..0x4AB593) jumps to Stub_PhysFree, which also accepts our block.
+static int g_physPieces = 120;
+static DWORD g_physExtraLo = 0, g_physExtraHi = 0; static int g_physExtraN = 0; static bool g_physPushed = false;
+static __declspec(naked) void Stub_PhysFree()
+{
+    __asm {
+        cmp  esi, 0x6211E0
+        jb   extra
+        cmp  esi, 0x628580
+        jb   dofree
+    extra:
+        cmp  esi, dword ptr [g_physExtraLo]
+        jb   done
+        cmp  esi, dword ptr [g_physExtraHi]
+        jae  done
+    dofree:
+        push esi
+        mov  ecx, 0x6211E0
+        mov  eax, 0x4A9B50
+        call eax
+    done:
+        push 0x4AB594
+        ret
+    }
+}
+static void PhysPoolPush()       // once, from the game thread, after the game built its free list
+{
+    if (g_physPushed || !g_physExtraN) return;
+    __try {
+        if (!*(volatile DWORD*)0x628580 && !*(volatile int*)0x628598) return;        // not built yet
+        for (int i = 0; i < g_physExtraN; ++i) {
+            DWORD it = g_physExtraLo + i * 0x250;
+            *(volatile DWORD*)it = *(volatile DWORD*)0x628580;
+            *(volatile DWORD*)0x628580 = it;
+        }
+        *(volatile int*)0x62858C += g_physExtraN;
+        g_physPushed = true;
+        Log("limits: physics pieces pool 50 -> %d (free %d, used %d)", 50 + g_physExtraN, *(volatile int*)0x62858C, *(volatile int*)0x628598);
+    } __except (1) { g_physPushed = true; Log("limits: physics pieces pool - push failed"); }
+}
+struct PieceAge { DWORD obj, handle, born; };
+static PieceAge g_pieceAges[256]; static int g_pieceAgeN = 0;
+static int g_pieceGone = 0, g_pieceGoneEarly = 0; static DWORD g_pieceAgeSum = 0, g_pieceAgeMin = 0xFFFFFFFF;
+static void PieceAgeTrack(DWORD obj)
+{
+    if (!obj) { InterlockedIncrement(&g_lostPieces); return; }
+    if (g_pieceAgeN >= 256) return;
+    __try { g_pieceAges[g_pieceAgeN++] = { obj, *(volatile DWORD*)(obj + 0x14), GetTickCount() }; } __except (1) {}
+}
+static int g_pieceRecycled = 0;
+static void PieceAgeTick(DWORD now)
+{
+    float life = 10.0f; __try { life = *(float*)0x411BFE; } __except (1) {}
+    if (g_gibStay) life = 1e9f;                                     // v1.113: no lifetime - every loss is "early"
+    // v1.113: pieces that stay forever would fill the physics pool (free count [0x62858C]) and new gibs would not
+    // spawn: below 12 free, the oldest tracked piece OUT OF VIEW (0x512B40 sphere test, else the oldest) is deleted the
+    // way the game deletes an expired one (0x4A9230), at most 2 per frame.
+    if (g_gibStay) {
+        for (int rep = 0; rep < 2; ++rep) {
+            int freeN = 99; __try { freeN = *(volatile int*)0x62858C; } __except (1) {}
+            if (freeN >= 12 || g_pieceAgeN == 0) break;
+            int pick = -1, pickSeen = -1;
+            for (int i = 0; i < g_pieceAgeN; ++i) {
+                PieceAge& a = g_pieceAges[i]; bool out = true;
+                __try { if (((DWORD (__cdecl*)(DWORD))0x4A8D20)(a.handle) != a.obj) continue;
+                        if (*(volatile DWORD*)(a.obj + 0x84) & 2) continue;                 // already being deleted
+                        out = ((bool (__cdecl*)(float*, float))0x512B40)((float*)(a.obj + 0x1C), 0.5f); } __except (1) { continue; }
+                if (out) { if (pick < 0 || a.born < g_pieceAges[pick].born) pick = i; }
+                else if (pickSeen < 0 || a.born < g_pieceAges[pickSeen].born) pickSeen = i;
+            }
+            if (pick < 0) pick = pickSeen;
+            if (pick < 0) break;
+            __try { ((void (__cdecl*)(DWORD))0x4A9230)(g_pieceAges[pick].obj); } __except (1) {}
+            if (g_pieceRecycled++ < 10) Log("gore: physics pool nearly full (%d free) - oldest %s gib piece removed (age %u s)", freeN,
+                pick == pickSeen ? "visible" : "unseen", (now - g_pieceAges[pick].born) / 1000);
+            g_pieceAges[pick] = g_pieceAges[--g_pieceAgeN];
+        }
+    }
+    for (int i = 0; i < g_pieceAgeN; ) {
+        PieceAge& a = g_pieceAges[i]; bool gone = false;
+        __try { gone = ((DWORD (__cdecl*)(DWORD))0x4A8D20)(a.handle) != a.obj; } __except (1) { gone = true; }
+        if (gone) {
+            DWORD age = now - a.born; ++g_pieceGone; g_pieceAgeSum += age; if (age < g_pieceAgeMin) g_pieceAgeMin = age;
+            if (age + 2000 < (DWORD)(life * 1000)) ++g_pieceGoneEarly;
+            g_pieceAges[i] = g_pieceAges[--g_pieceAgeN]; continue;
+        }
+        ++i;
+    }
+}
+static void LimitSummary(const char* why)
+{
+    if (!g_limSince || GetTickCount() - g_limSince < 60000) return;      // loading screens / cutscenes: nothing to say
+    char line[1800]; int o = _snprintf(line, sizeof(line), "LIMITS (%s, %u min): highest/limit (now) - ", why, (GetTickCount() - g_limSince) / 60000);
+    for (int i = 0; i < LM_N && o > 0 && o < (int)sizeof(line) - 80; ++i) {
+        const LimitStat& s = g_lim[i];
+        if (g_limCap[i] > 0) o += _snprintf(line + o, sizeof(line) - o, "%s%s %d/%d (now %d)", i ? ", " : "", s.name, s.peak, g_limCap[i], s.now);
+        else o += _snprintf(line + o, sizeof(line) - o, "%s%s %d (now %d)", i ? ", " : "", s.name, s.peak, s.now);
+        if (s.full) o += _snprintf(line + o, sizeof(line) - o, " (FULL x%d)", s.full);
+    }
+    Log("%s", line);
+    Log("GORE LOST (%s): blood splats reused %ld, splat groups full %ld, floor / wall marks removed (pool full) %ld, "
+        "gib pieces not spawned (physics pool full) %ld, gib pieces gone %d (%d before their lifetime; average age %.1f s, "
+        "youngest %.1f s)", why, g_lostSplats, g_lostGroups, g_lostMarks, g_lostPieces, g_pieceGone, g_pieceGoneEarly,
+        g_pieceGone ? g_pieceAgeSum / 1000.0 / g_pieceGone : 0.0, g_pieceGone ? g_pieceAgeMin / 1000.0 : 0.0);
+}
+static void LimitReset()
+{
+    for (auto& s : g_lim) { s.peak = 0; s.full = 0; s.lastFull = 0; }
+    g_lostSplats = g_lostGroups = g_lostMarks = g_lostPieces = 0;                 // v1.74
+    g_pieceGone = g_pieceGoneEarly = 0; g_pieceAgeSum = 0; g_pieceAgeMin = 0xFFFFFFFF; g_pieceAgeN = 0;
+    g_limSince = g_limLastSum = GetTickCount();
+}
+static void LimitMonitorTick()
+{
+    if (!g_limitMon) return;
+    DWORD now = GetTickCount();
+    if (now - g_limLastTick < 1000) return;
+    g_limLastTick = now;
+    // levels: the "level running" flag [0x759BDC] bit 0 and the player entity [0x6B70FC] (new = restart / next level).
+    // Each level gets its own summary; menus are not counted.
+    static bool wasRunning = false; static DWORD wasPlayer = 0;
+    bool running = false; DWORD player = 0;
+    __try { running = (*(volatile BYTE*)0x759BDC & 1) != 0; player = *(volatile DWORD*)0x6B70FC; } __except (1) {}
+    if (running && player) {
+        if (!wasRunning || player != wasPlayer) {
+            if (wasRunning) LimitSummary("level restarted");
+            LimitReset();
+        }
+    } else {
+        if (wasRunning) LimitSummary("level ended");
+        g_limSince = 0;
+    }
+    wasRunning = running && player; wasPlayer = player;
+    if (!g_limSince) return;
+    __try {
+        for (int i = 0; i < LM_N; ++i) {
+            int cap = 0, u = LimitUsed(i, &cap);
+            g_limCap[i] = cap;
+            LimitStat& s = g_lim[i];
+            s.now = u;
+            if (u > s.peak) s.peak = u;
+            bool full = i == LM_NORAG ? u > 0 : (i == LM_LEVEL ? cap > 0 && u * 100 >= cap * 95 : cap > 0 && u >= cap);
+            if (full && now - s.lastFull > 10000) {
+                ++s.full; s.lastFull = now;
+                if (i == LM_NORAG) Log("LIMIT: %d dead bod%s got no ragdoll (slots busy, 2 started that frame, or the game refused it - far / off-screen bodies)", u, u == 1 ? "y" : "ies");
+                else Log("LIMIT FULL: %s %d of %d", s.name, u, cap);
+            }
+        }
+    } __except (1) {}
+    // v1.113: PieceAgeTick runs every frame from GibBloodTick (pool room for the staying gib pieces)
+    if (now - g_limLastSum > (DWORD)g_limitMin * 60000) { g_limLastSum = now; LimitSummary("timed"); }
+}
 static __declspec(naked) void Stub_WorldInit()   // replaces "mov eax, 0x1106000" (array start) in 0x40A200
 {
     __asm {
@@ -4741,6 +8794,7 @@ static void InstallGunCamera()
     char ini[MAX_PATH]; snprintf(ini, sizeof(ini), "%s\\ExtendedCut.ini", g_dir);
     g_gunCam = GetPrivateProfileIntA("Settings", "GunInterrogationCamera", 1, ini);
     if (g_gunCam < 0 || g_gunCam > 3) g_gunCam = 1;
+    g_envCams = GetPrivateProfileIntA("Settings", "CustomInterrogationCameras", 1, ini) ? 1 : 0;   // v1.127
     bool tableOk = !memcmp((void*)0x667484, kCamRetail, 36) || !memcmp((void*)0x667484, kCamE2, 36);
     bool siteOk = !memcmp((void*)0x4D8C08, "\x33\xD2\x33\xC0\xB9\x18\x74\x66\x00", 9);
     // the old patched exe ("call 0x5F4C00" + 4 nops, its random pick in a code cave) - same 9 bytes, so take it over
@@ -4831,15 +8885,42 @@ static void InstallGoreLimits()
         PatchJmpOrCall(0x40A1B0, 0xE9, (void*)WorldFadeOne, 5);
         Log("limits: floor / wall decals: pool %d at the next level load, keep-blood rule on", kWorldCaps[g_goreWorld]);
     } else Log("limits: floor / wall decal code not as expected - unchanged");
+    // v1.73 (user, Nov 24: "blood and gibs disappear pretty quickly now"): the blood DROP splats (0x41F5C0 drops ->
+    // 0x40BB00) have their own pool of 400 (static array 0x6971B8..0x6A07B8, 0x60 each, built by 0x40B580 at every
+    // level start; when full the oldest splat is reused, 0x40B910). Our head-pop splatter, bleeding pieces and stump
+    // spurts make ~150 drops per head pop -> 2-3 head pops recycled the older blood. [Gore] SplatPool (default 2000,
+    // 0 = retail 400): our own array; only the init's start (0x40B598) and end (0x40B698) know the array.
+    {   char ini[MAX_PATH]; snprintf(ini, sizeof(ini), "%s\\ExtendedCut.ini", g_dir);
+        int n = (int)GetPrivateProfileIntA("Gore", "SplatPool", 2000, ini); n = n / 5 * 5;
+        if (n > 400 && n <= 10000 && *(BYTE*)0x40B597 == 0xB8 && *(BYTE*)0x40B697 == 0x3D) {
+            BYTE* arr = (BYTE*)VirtualAlloc(nullptr, (SIZE_T)n * 0x60, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (arr && PatchImm32(0x40B598, 0x006971B8, (DWORD)arr, "splat pool start") &&
+                PatchImm32(0x40B698, 0x006A07B8, (DWORD)(arr + n * 0x60), "splat pool end"))
+                Log("limits: blood drop splats 400 -> %d (from the next level load)", n);
+            else Log("limits: blood drop splat pool not changed");
+        } else Log("limits: blood drop splats 400 (SplatPool=%d)", n);
+        if (GetPrivateProfileIntA("Display", "AlphaBackBuffer", 1, ini) && *(BYTE*)0x511DCC == 0xA3 && *(DWORD*)0x511DCD == 0x913C58) {
+            PsCall(0x511DCC, (void*)Stub_BackBufferFormat);           // v1.81 test
+            // full screen: "Resolution Bit Depth" 16 (registry HKCU\Software\THQ\The Punisher - the launcher's default on
+            // this PC) -> R5G6B5 (0x511E47) and the 16-bit B&W shader slaughter_mode_16 (0x514E40) = no colour kept at all.
+            // jne at 0x511E45 -> jmp: always A8R8G8B8.
+            if (*(BYTE*)0x511E45 == 0x75) { static const BYTE j = 0xEB; PsWrite(0x511E45, &j, 1); }
+            Log("display: back buffer with alpha (A8R8G8B8, also when the game is set to 16-bit) - B&W keeps colour where the frame says so");
+        }
+    }
+    PsInstallButton();                                                 // v1.82 (does nothing while the toggle is off)
     // v0.50: physical gib pieces last 60 s instead of 10 (the old exe patch; longer crashes at 0x5792F3)
     {   // v0.50.1: option, default 10 s = retail (60 s pieces are linked to the zoo crash at 0x5792F3)
         char ini[MAX_PATH]; snprintf(ini, sizeof(ini), "%s\\ExtendedCut.ini", g_dir);
-        int sec = GetPrivateProfileIntA("Gore", "GibPieceSeconds", 10, ini);
+        int sec = GetPrivateProfileIntA("Gore", "GibPieceSeconds", 30, ini);   // v1.73: default 30 (user: gibs vanish fast)
         if (sec > 60) sec = 60;
         float f = (float)sec; DWORD v; memcpy(&v, &f, 4);
         if (sec > 10 && *(DWORD*)0x411BFE == 0x41200000) PatchImm32(0x411BFE, 0x41200000, v, "gib piece lifetime");
         Log("limits: gib pieces last %.0f s (GibPieceSeconds=%d)", *(float*)0x411BFE, sec);
+        g_gibStay = GetPrivateProfileIntA("Gore", "GibPiecesStay", 1, ini) ? 1 : 0;          // v1.113
+        if (g_gibStay) Log("limits: gib pieces stay for the whole level (GibPiecesStay=1; the oldest unseen one makes room when the physics pool is full)");
     }
+    DestroyLogInstall();                                               // v1.113 rig diagnostic
     // (5) per-kill wound marks
     if (!memcmp((void*)0x4CDA33, "\xA1\x30\x11\x7D\x00", 5)) {
         PatchJmpOrCall(0x4CDA33, 0xE8, (void*)Stub_QkDecal, 5);
@@ -4960,6 +9041,82 @@ static void InstallGore(const char* ini)
     g_goreGunHeads = (int)GetPrivateProfileIntA("Gore", "GunfireHeads", 0, ini);              // v0.48.1
     if (g_goreGunHeads < 0) g_goreGunHeads = 0; if (g_goreGunHeads > 3) g_goreGunHeads = 3;
     g_goreCritPct = (int)GetPrivateProfileIntA("Gore", "CritChance", 25, ini);                // v0.50.8
+    g_gunPool = GetPrivateProfileIntA("Gore", "GunInterrogationPool", 1, ini) ? 1 : 0;        // v1.63
+    g_headChunks = (int)GetPrivateProfileIntA("Gore", "HeadGibChunks", 3, ini);                 // v1.63
+    g_envGibBox = GetPrivateProfileIntA("Gore", "EnvKillGibBox", 1, ini) ? 1 : 0;               // v1.99c
+    if (g_headChunks < 0) g_headChunks = 0; if (g_headChunks > 4) g_headChunks = 4;
+    PatchCall(0x411C4D, (void*)Hook_GibPiece, 0x4AE090);                                       // v1.63: extra head gib chunks
+    g_headSplatter = GetPrivateProfileIntA("Gore", "HeadPopSplatter", 1, ini) ? 1 : 0;        // v1.66
+    g_stumpBleed = GetPrivateProfileIntA("Gore", "StumpBleed", 1, ini) ? 1 : 0;               // v1.70
+    { char nd[32]; GetPrivateProfileStringA("Developer", "NooseDripDown", "0.05", nd, sizeof(nd), ini); g_nooseDripDown = (float)atof(nd);
+      if (g_nooseDripDown < -3.0f) g_nooseDripDown = -3.0f; if (g_nooseDripDown > 1.0f) g_nooseDripDown = 1.0f; }   // v1.137
+    g_nooseAnimLog = GetPrivateProfileIntA("Developer", "NooseAnimLog", 0, ini) ? 1 : 0;      // v1.147: off (test done)
+    g_deathVariety = GetPrivateProfileIntA("Gore", "DeathVariety", 0, ini) ? 1 : 0;
+#ifdef EC_RELEASE
+    g_deathVariety = 0;   // release 0.4.0: not in this release
+#endif           // v1.76
+    g_dvPoseShare = (int)GetPrivateProfileIntA("Gore", "DeathPoseShare", 45, ini);            // v1.113
+    g_ragFixes = GetPrivateProfileIntA("Gore", "RagdollFixes", 1, ini) ? 1 : 0;               // v1.76
+    if (g_ragFixes) {
+        PatchByte(0x55201A, 0x01, 0x7F, "ragdolls per frame");
+        if (*(BYTE*)0x552F91 == 0xD8 && *(BYTE*)0x552F92 == 0x1D) PatchImm32(0x552F93, 0x005F5300, (DWORD)&g_ragSettle, "ragdoll settle time");
+        Log("ragdoll: no per-frame start limit, late slot for bodies that missed one, settle after %.0f s", g_ragSettle);
+    }
+    g_pieceBlood = GetPrivateProfileIntA("Gore", "GibPieceBlood", 1, ini) ? 1 : 0;            // v1.66
+    PatchCall(0x411D2C, (void*)Hook_HeadDrops, 0x41F5C0);                                      // v1.66: head pop drops
+    PatchCall(0x40BBA0, (void*)Hook_SplatGet, 0x40B910);                                       // v1.74: count reused splats
+    PatchCall(0x40BB8D, (void*)Hook_GroupGet, 0x40B770);                                       // v1.74: count full splat groups
+    PatchCall(0x40B08E, (void*)Hook_MarkFullRemove, 0x40A100);                                 // v1.74: count removed floor marks
+    {   // v1.75: physics pieces pool
+        g_physPieces = (int)GetPrivateProfileIntA("Gore", "PhysicsPieces", 120, ini);
+        if (g_physPieces > 127) g_physPieces = 127;
+        if (g_physPieces > 50 && *(BYTE*)0x4AD7DF == 0x32 && !memcmp((void*)0x4AB579, "\x81\xFE\xE0\x11\x62\x00", 6)) {
+            g_physExtraN = g_physPieces - 50;
+            BYTE* blk = (BYTE*)VirtualAlloc(nullptr, (SIZE_T)g_physExtraN * 0x250, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (blk) {
+                g_physExtraLo = (DWORD)blk; g_physExtraHi = (DWORD)blk + g_physExtraN * 0x250;
+                PatchJmpOrCall(0x4AB579, 0xE9, (void*)Stub_PhysFree, 0x1B);
+                PatchByte(0x4AD7DF, 0x32, (BYTE)g_physPieces, "physics pieces cap");
+                Log("limits: physics pieces pool -> %d at the first level (extra block %08X)", g_physPieces, g_physExtraLo);
+            } else g_physExtraN = 0;
+        } else Log("limits: physics pieces pool 50 (PhysicsPieces=%d)", g_physPieces);
+    }
+    {   // v1.68: the physics minimum sizes in 0x4B5E30 -> our floats (the game's values except while a gib piece spawns)
+        static const DWORD box[] = { 0x4B625A, 0x4B626F, 0x4B6288, 0x4B638E, 0x4B63A7, 0x4B63C0 }, ball[] = { 0x4B6336, 0x4B640E, 0x4B64B4 };
+        int ok = 0;
+        for (DWORD a : box)  if (*(BYTE*)a == 0xD8 && *(BYTE*)(a + 1) == 0x1D && PatchImm32(a + 2, 0x005F56B8, (DWORD)&g_physBoxMin, "gib box min")) ++ok;
+        for (DWORD a : ball) if (*(BYTE*)a == 0xD8 && *(BYTE*)(a + 1) == 0x1D && PatchImm32(a + 2, 0x005F532C, (DWORD)&g_physBallMin, "gib ball min")) ++ok;
+        Log("gore: gib pieces %s (%d of 9 physics size checks redirected)", ok == 9 ? "lie on the ground (their real size, retail: a 30 cm box)" : "as in retail", ok);
+    }
+    Log("gore: head pop blood %s, gib pieces bleed %s", g_headSplatter ? "Splatter" : "Original (drops on the neck)", g_pieceBlood ? "on" : "off");
+    Log("gore: %d extra chunk(s) per head gib (HeadGibChunks)", g_headChunks);
+    {   char kn[32]; GetPrivateProfileStringA("Developer", "PoolTestKey", "", kn, sizeof(kn), ini);
+        for (char* c = kn; *c; ++c) if (*c == ';' || *c == ' ') { *c = 0; break; }
+        Target tk = ParseTarget(kn); g_poolTestVk = kn[0] && tk.kind == T_KEY ? tk.value : 0;
+        GetPrivateProfileStringA("Developer", "KillTestKey", "", kn, sizeof(kn), ini);          // v1.76
+        for (char* c = kn; *c; ++c) if (*c == ';' || *c == ' ') { *c = 0; break; }
+        Target kt = ParseTarget(kn); g_killTestVk = kn[0] && kt.kind == T_KEY ? kt.value : 0;
+        GetPrivateProfileStringA("Developer", "LoadPositionKey", "", kn, sizeof(kn), ini);
+        for (char* c = kn; *c; ++c) if (*c == ';' || *c == ' ') { *c = 0; break; }
+        Target lt = ParseTarget(kn); g_loadPosVk = kn[0] && lt.kind == T_KEY ? lt.value : 0;
+        GetPrivateProfileStringA("Developer", "InterrogationPushKey", "", kn, sizeof(kn), ini);   // v1.99c rig
+        for (char* c = kn; *c; ++c) if (*c == ';' || *c == ' ') { *c = 0; break; }
+        { Target t = ParseTarget(kn); g_devPushVk = kn[0] && t.kind == T_KEY ? t.value : 0; }
+        GetPrivateProfileStringA("Developer", "InterrogationPullKey", "", kn, sizeof(kn), ini);
+        for (char* c = kn; *c; ++c) if (*c == ';' || *c == ' ') { *c = 0; break; }
+        { Target t = ParseTarget(kn); g_devPullVk = kn[0] && t.kind == T_KEY ? t.value : 0; }
+        GetPrivateProfileStringA("Developer", "FetchEnemyKey", "", kn, sizeof(kn), ini);        // v1.99 rig
+        for (char* c = kn; *c; ++c) if (*c == ';' || *c == ' ') { *c = 0; break; }
+        Target ft = ParseTarget(kn); g_fetchVk = kn[0] && ft.kind == T_KEY ? ft.value : 0;
+        GetPrivateProfileStringA("Developer", "PistolSlaughterKey", "", kn, sizeof(kn), ini);   // v1.78 test
+        for (char* c = kn; *c; ++c) if (*c == ';' || *c == ' ') { *c = 0; break; }
+        Target pt = ParseTarget(kn); g_psVk = kn[0] && pt.kind == T_KEY ? pt.value : 0;
+        { char sb[32]; GetPrivateProfileStringA("Developer", "PistolSlaughterSlowmo", "1.6", sb, sizeof(sb), ini); g_psSlow = (float)atof(sb); if (g_psSlow < 1.0f) g_psSlow = 1.0f; }
+        { char sb[32]; GetPrivateProfileStringA("Developer", "PistolSlaughterGrey", "0.75", sb, sizeof(sb), ini); g_psStrength = (float)atof(sb); if (g_psStrength < 0) g_psStrength = 0; if (g_psStrength > 1) g_psStrength = 1; }
+        g_limitMon = GetPrivateProfileIntA("Developer", "LimitMonitor", 1, ini) ? 1 : 0;           // v1.65
+        g_limitMin = (int)GetPrivateProfileIntA("Developer", "LimitSummaryMinutes", 5, ini); if (g_limitMin < 1) g_limitMin = 1;
+        Log("limit monitor: %s", g_limitMon ? "on (LIMITS lines in this log)" : "off");
+        GetPrivateProfileStringA("Developer", "PoolLift", "0.03", kn, sizeof(kn), ini); g_poolLift = (float)atof(kn); }
     if (g_goreCritPct < 5) g_goreCritPct = 5; if (g_goreCritPct > 100) g_goreCritPct = 100;
     {   // v0.50.8: critical head-shot hook (always installed; does nothing unless GunfireHeads = 3)
         static const BYTE want[6] = { 0x8B, 0x8B, 0xD0, 0x09, 0x00, 0x00 };
@@ -5376,12 +9533,60 @@ static void __cdecl HudViewport(int x, int y, int w, int h)
             *(volatile int*)0x91325C, *(volatile int*)0x913260, *(volatile int*)0x913270, *(volatile int*)0x913278, SW, SH, g_hudK);
     }
 }
+// ---- v1.69 (user, Nov 24): BETA INTERROGATION ([Beta] Interrogation2004, menu Restored content). The 2004 press
+// shots show interrogations with NO meter: you hurt the enemy enough, without killing him, to break him.
+// Retail (notes\OLD_INTERROGATION_RESEARCH_2026-11-24.md): the victim has health +0xD8 and a separate composure +0x888
+// (max +0x49C = his max health). Damage drains composure; the break check 0x4D04D0 (called at 0x4D9F3D) breaks him
+// after 3 s with composure / max between 0.20 and 0.20 + Compliance Percent. The game itself sets composure = health
+// for one victim state (+0x270 == 0x24, 0x4D48F0) - that is the old rule.
+// Beta: the meter is not drawn (Hook_HudMeterCall), and for HURT interrogations (a damage type that does 1 - 999
+// damage) composure = health right before every break check -> hurt him into the zone and keep him alive 3 s.
+// THREAT interrogations (gun tension, chipper, railings, ... - only 0 or a kill's 1000+ damage) keep the fear rule.
+// Damage types: pointers at group +0xCC + i*4 (i = 1..3), damage = int at +0.
+static DWORD g_biGroup = 0; static int g_biHurt = 0;
+static bool BetaIntHurt()
+{
+    DWORD g = *(volatile DWORD*)kCurrentInterrogation;
+    if (!g) return false;
+    if (g != g_biGroup) {
+        g_biGroup = g; g_biHurt = 0;
+        char dmg[64] = ""; int o = 0;
+        for (int i = 1; i <= 3; ++i) {
+            DWORD r = *(volatile DWORD*)(g + 0xCC + i * 4);
+            if (r < 0x10000) continue;
+            int d = *(volatile int*)r;
+            o += _snprintf(dmg + o, sizeof(dmg) - o, "%s%d", o ? " / " : "", d);
+            if (d > 0 && d < 1000) g_biHurt = 1;
+        }
+        Log("beta interrogation: damage %s -> %s", dmg[0] ? dmg : "none", g_biHurt ? "HURT (break by health, no meter)" : "THREAT (the game's fear rule, no meter)");
+    }
+    return g_biHurt != 0;
+}
+static void __cdecl Hook_IntBreak(DWORD a, DWORD b)
+{
+    if (g_betaInterrog) {
+        __try {
+            if (BetaIntHurt()) {
+                DWORD v = ((DWORD (__cdecl*)(DWORD))0x4167C0)(*(volatile DWORD*)(b + 0x878));
+                if (v) {
+                    float hp = *(volatile float*)(v + 0xD8), mx = *(volatile float*)(v + 0x49C);
+                    if (mx > 0) *(volatile float*)(v + 0x888) = hp < 0 ? 0 : (hp > mx ? mx : hp);
+                }
+            }
+        } __except (1) {}
+    }
+    ((void (__cdecl*)(DWORD, DWORD))0x4D04D0)(a, b);
+}
 // v1.56: block wrappers at the two call sites in the HUD (0x465679 meter(player) - ESI also set by the caller;
 // 0x46568D wheel(), no stack arguments). Registers are kept exactly as the game set them.
 static DWORD g_fnHudMeter = 0x464150, g_fnHudWheel = 0x464990;
 static __declspec(naked) void Hook_HudMeterCall()
 {
     __asm {
+        cmp  dword ptr [g_betaInterrog], 0   // v1.69: beta interrogation = no meter
+        je   draw
+        ret
+    draw:
         pushad
         push 0
         call HudBlockBegin
@@ -5449,14 +9654,22 @@ static void DrawChoiceStick(int cx, int cy)
     if (!looked[set]) {
         looked[set] = true;
         int found = 0;
+        // v1.60 (tester, PlayStation prompts, release 0.3.4): the release mini.vpp has no _p set (PS2-disc pictures), but
+        // 0x50C750 returns a handle for a MISSING name too (a new blank 32x32 grey placeholder each time; PC test:
+        // "ec_nopic.tga" -> 32x32) -> "5 of 5 found" and a grey square in the middle of the choice wheel that never
+        // showed the direction. The stick pictures are 64x64: anything else = missing. (Names max 23 characters: a
+        // longer one overruns the game's buffer and crashes it.)
         for (int i = 0; i < 5; ++i) {
             char nm[40]; const char* base = kStickTex[i];
             size_t n = strlen(base) - 4;                                      // without ".tga"
             snprintf(nm, sizeof(nm), "%.*s%s.tga", (int)n, base, kSets[set]);
-            int h = -1;
+            int h = -1, tw = 0, th = 0;
             __try { h = ((int (__cdecl*)(const char*, int))0x50C750)(nm, -1); } __except (1) { h = -1; }
+            if (h >= 0) { __try { ((void (__cdecl*)(int, int*, int*))0x50BEB0)(h, &tw, &th); } __except (1) { tw = th = 0; } }
+            if (tw != 64 || th != 64) h = -1;
             styled[set][i] = h; if (h >= 0) ++found;
         }
+        if (found < 5) for (int i = 0; i < 5; ++i) styled[set][i] = -1;   // a whole set or none (no mixed sticks)
         Log("stick pictures (%s): %d of 5 found%s", kSets[set], found, found == 5 ? "" : " - using the HUD's own picture");
     }
     int tex = styled[set][idx] >= 0 ? styled[set][idx] : *(volatile int*)(kStickHandles + idx * 4);
@@ -6226,8 +10439,10 @@ static int __cdecl Hook_ScoreSprite(DWORD a1, DWORD a2, DWORD a3, DWORD a4, DWOR
     return HudPic20((int)a1, (int)a2, (int)a3, (int)a4, (int)a5, (int)a6, (int)a7, (int)a8, (int)a9, (int)a10, (int)a11,
                     a12, a13, (int)a14);   // v0.42: HUD size
 }
+static void PsIdleReticle();                                       // v1.86
 static void __cdecl Hook_ScoreHud(int player)
 {
+    PsIdleReticle();                                               // v1.86: idle slaughter reticle (HUD pass)
     g_scoreHudOn = g_betaComboHud != 0;
     g_scoreSeen = false;
     ((void(__cdecl*)(int))0x46B300)(player);
@@ -6589,6 +10804,45 @@ static void InstallShapeGuard()
     FlushInstructionCache(GetCurrentProcess(), p, 8);
     Log("crash guard: physics shape walk at 005792EB guarded");
 }
+// v1.161 (Deck crash, Grand Nixon Island, right after a human-shield grab: 004D8E97 read [0+0xCC]): retail bug in the
+// player's kill / interrogation animation-trigger code (function around 0x4D8C80, ebx = the actor). When no interrogation
+// is running ([0x7E2DBC] = 0, test at 0x4D8C97 -> 0x4D8E43) the trigger checks still go on, and the triggers at 0x4D8E4A
+// ([0x61F130]) and 0x4D8E79 ([0x61F134]) then read the interrogation record without a null check. Guard both: no record
+// -> skip that trigger's block (to 0x4D8E79 / 0x4D92C8, where the next trigger check starts).
+static const DWORD kIgA_Ok = 0x4D8E68, kIgA_Skip = 0x4D8E79, kIgB_Ok = 0x4D8E9E, kIgB_Skip = 0x4D92C8;
+__declspec(naked) static void IgGuardA()   // at 0x4D8E60: mov eax,[0x7E2DBC]; mov ecx,[eax+0x54]
+{
+    __asm {
+        mov  eax, dword ptr ds:[0x7E2DBC]
+        test eax, eax
+        jz   skip
+        mov  ecx, dword ptr [eax + 0x54]
+        jmp  dword ptr [kIgA_Ok]
+    skip:
+        jmp  dword ptr [kIgA_Skip]
+    }
+}
+__declspec(naked) static void IgGuardB()   // at 0x4D8E92: mov eax,[0x7E2DBC]; test byte [eax+0xCC],0x10 (then je 0x4D92BA)
+{
+    __asm {
+        mov  eax, dword ptr ds:[0x7E2DBC]
+        test eax, eax
+        jz   skip
+        test byte ptr [eax + 0xCC], 0x10
+        jmp  dword ptr [kIgB_Ok]          // 0x4D8E9E = the je that follows reads these flags
+    skip:
+        jmp  dword ptr [kIgB_Skip]
+    }
+}
+static void InstallInterrogationNullGuard()
+{
+    static const BYTE a[8] = { 0xA1, 0xBC, 0x2D, 0x7E, 0x00, 0x8B, 0x48, 0x54 };
+    static const BYTE b[12] = { 0xA1, 0xBC, 0x2D, 0x7E, 0x00, 0xF6, 0x80, 0xCC, 0x00, 0x00, 0x00, 0x10 };
+    if (memcmp((void*)0x4D8E60, a, 8) || memcmp((void*)0x4D8E92, b, 12)) { Log("crash guard: bytes at 004D8E60 / 004D8E92 not as expected - skipped"); return; }
+    PatchJmpOrCall(0x4D8E60, 0xE9, (void*)IgGuardA, 8);
+    PatchJmpOrCall(0x4D8E92, 0xE9, (void*)IgGuardB, 12);
+    Log("crash guard: kill-animation triggers without an interrogation (004D8E60 / 004D8E92) guarded");
+}
 // ---------------------------------------------------------------- v0.53: 2004 HUD ([Beta] Hud2004)
 // The HUD of Josh Nizzi's 2004 PS2 dev grabs: cracked skull, slate-blue health bar + grey bar in metal frames,
 // sketchy corner brackets round the weapon, the 2004 M16 (+ M203) / grey-grunge weapon icons, 7-segment clip number
@@ -6698,15 +10952,35 @@ static int __cdecl Hook_H04Skip20(int tex, int x, int y, int w, int h, int u0, i
 }
 // weapon box frame -> sketch brackets (box x, y = the retail box position incl. slide)
 static bool  g_h04FrameSeen = false;   // v0.54.5: the frame hook ran for the box whose icon comes next
+static bool  g_h04BoxHidden = false;   // v1.123: the frame hook hid this box (weapon switch) - its icon hides too
 static DWORD g_h04DualAt = 0;          // v0.54.5: last time a SECOND, different box was drawn (= dual wield)
 static int   g_h04LastFrameX = -99999; static DWORD g_h04LastFrameT = 0;
+// v1.121 (user, Deck 1.120 screens 13:47: brackets + numbers without the gun "in between animations"): a weapon
+// switch calls 0x46BD70(hand, weapon, ...) = flag 8 in [0x739E80 + hand * 4] + a 200 ms timer; while it is set the box
+// function 0x46C210 skips the GUN picture only (0x46C484 test 8) and still draws the frame + numbers. Retail = a full
+// box with no gun for a moment; with the 2004 brackets it looked broken -> the brackets and numbers hide with the gun.
+// The flag pointer is the box function's local [esp + 0x18] (S = its esp at the frame draw / the text draw).
+static bool H04Switching(const DWORD* S)
+{
+    // v1.123 (Deck 1.122 screen 14:12: switching away from dual Mac 10s, the other hand's box still showed its gun):
+    // either hand switching hides both boxes
+    __try {
+        DWORD p = S[6];
+        if (p < 0x739E80 || p >= 0x739E88) return false;
+        return ((*(volatile DWORD*)0x739E80 | *(volatile DWORD*)0x739E84) & 8) != 0;
+    } __except (1) { return false; }
+}
 static int __cdecl Hook_H04WeaponFrame(int tex, int x, int y, DWORD sx, DWORD sy)
 {
     if (!H04Weapons()) { g_h04BoxX = -99999; return HudPic80(tex, x, y, sx, sy); }
+    {
+        const DWORD* A = (const DWORD*)_AddressOfReturnAddress();
+        if (A[0] == 0x46C400 && H04Switching(A + 6)) { g_h04FrameSeen = false; g_h04BoxHidden = true; return 0; }   // v1.121 / v1.123
+    }
     DWORD now = GetTickCount();
     if (g_h04LastFrameX != -99999 && x != g_h04LastFrameX && now - g_h04LastFrameT < 60) g_h04DualAt = now;
     g_h04LastFrameX = x; g_h04LastFrameT = now;
-    g_h04BoxX = x; g_h04BoxY = y; g_h04FrameSeen = true;
+    g_h04BoxX = x; g_h04BoxY = y; g_h04FrameSeen = true; g_h04BoxHidden = false;
     H04Colour(255, 255, 255);
     H04Draw(g_h04Brk, x + 20, y + 23, 127, 62);     // v0.55: the dev brackets, grab 505,399 - 632,461 (box 485,376)
     return 0;
@@ -6738,6 +11012,8 @@ static int __cdecl Hook_H04SmallIcon(int tex, int x, int y, int w, int h, int u0
 static bool H04Icon(int tex, int x, int y)
 {
     bool frame = g_h04FrameSeen; g_h04FrameSeen = false;
+    bool hid = g_h04BoxHidden; g_h04BoxHidden = false;
+    if (hid && H04Weapons()) return true;      // v1.123: this box is hidden while switching - no gun either
     if (!H04Weapons() || g_h04BoxX == -99999) return false;
     bool m16 = false;
     int nt = H04NewFor(tex, &m16);
@@ -6770,10 +11046,12 @@ static bool H04Icon(int tex, int x, int y)
         H04Draw(nt, bx + 84 - dw / 2, by + 47 - dh / 2, dw, dh);
     }
     else {
-        // inside the brackets (x +22 .. +146): right-aligned, max 118 x 34, centred on the gun line
+        // inside the brackets (x +22 .. +146): max 118 x 34, centred on the gun line
+        // v1.119: centred between the brackets (was right-aligned: short guns like the Mac 10 / USAS-12 sat against
+        // the right bracket; long guns fill the box, so they stay where they were)
         float k = fminf(118.0f / w, 34.0f / h);
         int dw = (int)(w * k), dh = (int)(h * k);
-        H04Draw(nt, bx + 143 - dw, by + 47 - dh / 2, dw, dh);
+        H04Draw(nt, bx + 84 - dw / 2, by + 47 - dh / 2, dw, dh);
     }
     // brackets again ON TOP of the gun, as in the 2004 grabs
     H04Draw(g_h04Brk, g_h04BoxX + 20, g_h04BoxY + 23, 127, 62);
@@ -6810,6 +11088,7 @@ static void H04Text(int x, int y, const char* s, int font, float hgt, DWORD sx, 
 static void H04Ammo(DWORD* f)
 {
     if (!H04Weapons() || (BYTE)f[38] != 0 || g_h04BoxX == -99999) return;
+    if (H04Switching(f + 7)) { g_skipOnce = 1; return; }   // v1.121: switching - no numbers without the gun
     if (g_h04Font == -2) {
         __try { g_h04Font = ((int (__cdecl*)(const char*, int, int))0x518DC0)("digital_small.vf2", -1, 0); } __except (1) { g_h04Font = -1; }
         Log("2004 hud: digital_small.vf2 font %d", g_h04Font);
@@ -7759,6 +12038,8 @@ static void InstallBeta(const char* ini)
         for (int i = 0; i < 4; ++i) g_modAllow[i] = GetPrivateProfileIntA("Weapons", k[i], 1, ini) ? 1 : 0;
         g_blackColt = GetPrivateProfileIntA("Weapons", "BlackColt", 1, ini) ? 1 : 0;   // v0.89
         g_outfit = GetPrivateProfileIntA("Costume", "Outfit", 0, ini); if (g_outfit < 0 || g_outfit > 2) g_outfit = 0;   // v1.10
+        g_pjOwn = GetPrivateProfileIntA("Costume", "PrisonJungleOwn", 1, ini) ? 1 : 0;   // v1.118
+        g_coatLen = CoatLenFix(GetPrivateProfileIntA("Costume", "CoatLength", 0, ini));   // v1.163: CoatLenFix   // v1.155
         g_pcSkin = 0;   // v1.17: [Costume] PcSkin no longer read - the PC skins are costume folders (Costumes\PC skin - ...), live in any level
         int old = GetPrivateProfileIntA("Weapons", "M16LauncherIcon", 1, ini);   // v0.36 key, still read as the default
         g_hudM16GL = GetPrivateProfileIntA("Beta", "M16LauncherIcon", old, ini) ? 1 : 0;
@@ -7766,6 +12047,7 @@ static void InstallBeta(const char* ini)
         g_betaLifebar = GetPrivateProfileIntA("Beta", "Lifebar2004", 0, ini) ? 1 : 0;
         // v0.40: Developer page (console switches)
         g_devBigHead      = GetPrivateProfileIntA("Developer", "BigHead", 0, ini) ? 1 : 0;
+        g_devNoRagdoll    = GetPrivateProfileIntA("Developer", "NoRagdolls", 0, ini) ? 1 : 0;   // v1.70
         g_devForceBW      = GetPrivateProfileIntA("Developer", "ForceBlackWhite", 0, ini) ? 1 : 0;
         g_walkTest        = (int)GetPrivateProfileIntA("Developer", "WalkKeyTest", 0, ini);     // v1.150
         g_walkEnabled     = (int)GetPrivateProfileIntA("Settings", "WalkKeyOn", 1, ini) ? 1 : 0;
@@ -7775,6 +12057,7 @@ static void InstallBeta(const char* ini)
         g_bwFilter        = (int)GetPrivateProfileIntA("Display", "BlackWhite", 0, ini); if (g_bwFilter < 0 || g_bwFilter > 2) g_bwFilter = 0;
         g_bwSlaughter     = (int)GetPrivateProfileIntA("Display", "BlackWhiteSlaughter", 1, ini); if (g_bwSlaughter < 0 || g_bwSlaughter > 2) g_bwSlaughter = 1;
         g_shadowDist      = (int)GetPrivateProfileIntA("Display", "ShadowDistance", 12, ini);   // v0.81
+        g_frameCap        = (int)GetPrivateProfileIntA("Display", "FrameCap", 0, ini); if (g_frameCap < 0 || g_frameCap > 4) g_frameCap = 0;   // v1.167
 #ifdef EC_RELEASE
         g_achOn           = 0;                                  // release: achievements are not part of this release
 #else
@@ -7796,7 +12079,6 @@ static void InstallBeta(const char* ini)
         g_devOldReticle   = GetPrivateProfileIntA("Developer", "OldReticle", 0, ini) ? 1 : 0;
         g_devHudOff       = GetPrivateProfileIntA("Developer", "HudOff", 0, ini) ? 1 : 0;
         g_devLogBones     = GetPrivateProfileIntA("Developer", "LogBones", 0, ini) ? 1 : 0;
-        g_devHudMap       = GetPrivateProfileIntA("Developer", "HudMap", 0, ini) ? 1 : 0;
         g_devHudKey       = (int)GetPrivateProfileIntA("Developer", "HudToggle", 0, ini);
         if (g_devHudKey < 0 || g_devHudKey > 4) g_devHudKey = 0;
         { char hk[32]; GetPrivateProfileStringA("Developer", "HudToggleKey", "", hk, sizeof(hk), ini);
@@ -7958,6 +12240,18 @@ static void TeleportWrite()
     __try {
         e = *(volatile DWORD*)0x6B70FC;
         if (!e) return;
+        {   // v1.99b (rig): a human shield (+0x878 handle) moves along by the same step, so an environment kill can be
+            // tested at the teleport spot (it stayed behind before)
+            int sh = *(volatile int*)(e + 0x878); DWORD so = sh != -1 && sh ? ((DWORD (__cdecl*)(int))0x4A8D20)(sh) : 0;
+            if (so && so != e && *(volatile int*)(so + 0x10) == 0) {
+                float d[3]; for (int i = 0; i < 3; ++i) d[i] = g_tpPos[i] - *(volatile float*)(e + 0x1C + 4 * i);
+                if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 0.0001f) {
+                    float np[3]; for (int i = 0; i < 3; ++i) np[i] = *(volatile float*)(so + 0x1C + 4 * i) + d[i];
+                    memcpy((void*)(so + 0x1C), np, 12); memcpy((void*)(so + 0xA8), np, 12); memcpy((void*)(so + 0x19C), np, 12);
+                    static int nl = 0; if (nl++ < 6) Log("teleport: shield %08X moved along", so);
+                }
+            }
+        }
         memcpy((void*)(e + 0x1C), g_tpPos, 12);
         memcpy((void*)(e + 0xA8), g_tpPos, 12);
         memcpy((void*)(e + 0x19C), g_tpPos, 12);
@@ -7993,6 +12287,7 @@ static void SavePosition()
 }
 static void LoadPosition()
 {
+    if (g_tpDirty) { g_tpDirty = false; g_tpHave = false; }
     if (!g_tpHave) {
         char ini[MAX_PATH], v[256]; TpIni(ini, sizeof(ini));
         GetPrivateProfileStringA("Teleport", "Saved", "", v, sizeof(v), ini);
@@ -8022,15 +12317,9 @@ static void EnhMarkDirty();   // v1.58
 // v1.58: "Save as new kit" - the picked kit + the Mix parts picks -> Kits\Made in game\My kit N.json (the launcher's kit
 // format: parts / skull / shirt / fit). The launcher sees it too. The new kit is picked right away, Mix parts cleared.
 static std::string g_libSavedName;
-static void LibSaveKitAction()
+static void NameEditOpen(const std::string& file, const std::string& group, const std::string& name, const char* prefill = nullptr);   // v1.62 / v1.106
+static std::string LibKitJson(const LibKit* k, bool madeInGame)   // v1.71: shared by Save as new / Save over
 {
-    const LibKit* k = LibKitOf(g_costumeSel);
-    if (!k) { EnhStatus("Pick a kit first"); return; }
-    std::string dir = LibJoin(g_libDir, "Kits\\Made in game");
-    CreateDirectoryW(LibW(dir).c_str(), nullptr);
-    std::string name; char nb[32];
-    for (int n = 1; n < 1000; ++n) { snprintf(nb, sizeof(nb), "My kit %d", n); if (!LibIsFile(LibJoin(dir, std::string(nb) + ".json"))) { name = nb; break; } }
-    if (name.empty()) { EnhStatus("Too many kits in Made in game"); return; }
     std::string js = "{\n \"parts\": {";
     bool first = true;
     for (size_t pi = 0; pi < g_libParts.size(); ++pi) {
@@ -8043,7 +12332,12 @@ static void LibSaveKitAction()
     }
     js += "\n }";
     double fit[8]; std::string skull = LibSkullNow(*k, fit), shirt = LibShirtNow(*k);
-    if (!skull.empty()) js += ",\n \"skull\": " + JsonQ(skull.substr(skull.rfind('\\') + 1));
+    if (!skull.empty()) {                       // v1.62: the path under Skulls (group folders too), like the launcher writes it
+        std::string sd = LibJoin(g_libDir, "Skulls") + "\\", rel = skull.substr(skull.rfind('\\') + 1);
+        if (skull.size() > sd.size() && !_strnicmp(skull.c_str(), sd.c_str(), sd.size())) rel = skull.substr(sd.size());
+        for (auto& ch : rel) if (ch == '\\') ch = '/';
+        js += ",\n \"skull\": " + JsonQ(rel);
+    }
     if (!shirt.empty()) js += ",\n \"shirt\": " + JsonQ(shirt.substr(shirt.rfind('\\') + 1));
     js += ",\n \"fit\": {";
     for (int i = 0; i < 8; ++i) {
@@ -8052,14 +12346,64 @@ static void LibSaveKitAction()
         else snprintf(v, sizeof(v), "%s\n  \"%s\": %g", i ? "," : "", kFitKeys[i], fit[i]);
         js += v;
     }
-    js += "\n },\n \"made_in_game\": true\n}\n";
+    js += "\n }";
+    { int cl = g_mixCoat > 0 ? g_mixCoat - 1 : k->coatLen; if (cl >= 0) { char v[48]; snprintf(v, sizeof(v), ",\n \"coat_length\": %d", cl); js += v; } }   // v1.157
+    js += madeInGame ? ",\n \"made_in_game\": true\n}\n" : "\n}\n";
+    return js;
+}
+static void LibSaveKitAction()
+{
+    const LibKit* k = LibKitOf(g_costumeSel);
+    if (!k) { EnhStatus("Pick a kit first"); return; }
+    std::string dir = LibJoin(g_libDir, "Kits\\Made in game");
+    CreateDirectoryW(LibW(dir).c_str(), nullptr);
+    std::string name; char nb[32];
+    for (int n = 1; n < 1000; ++n) { snprintf(nb, sizeof(nb), "My kit %d", n); if (!LibIsFile(LibJoin(dir, std::string(nb) + ".json"))) { name = nb; break; } }
+    if (name.empty()) { EnhStatus("Too many kits in Made in game"); return; }
+    std::string js = LibKitJson(k, true);
     std::string path = LibJoin(dir, name + ".json");
+    std::string srcName = k->rel.substr(k->rel.find_last_of('/') == std::string::npos ? 0 : k->rel.find_last_of('/') + 1);   // v1.106
     if (!LibWrite(path, js.data(), js.size())) { EnhStatus("Could not save the kit (library folder read-only?)"); Log("costume: could not write %s", path.c_str()); return; }
     Log("costume: saved %s (kit %s + %d Mix parts change(s))", path.c_str(), k->display.c_str(), MixChanged());
     snprintf(g_costumeWanted, sizeof(g_costumeWanted), "Made in game / %s", name.c_str());
     MixReset(); g_costumeSel = 0; CostumeChanged(true);     // rescan picks the new kit by name (sel 0: the wanted name stays)
     g_libSavedName = name; EnhMarkDirty();                 // the new kit is written to the ini on close
-    char m[96]; snprintf(m, sizeof(m), "Saved as  Made in game / %s", name.c_str()); EnhStatus(m);
+    char m[96]; snprintf(m, sizeof(m), "Saved as  Made in game / %s - edit the name", name.c_str()); EnhStatus(m);
+    NameEditOpen(path, "Made in game", name, srcName.c_str());   // v1.106: starts as the kit it came from (edit it)
+}
+// v1.71 (user, Nov 24): "Save over this kit" - the Mix parts picks written INTO the picked kit's own file. Press twice
+// (confirm within 4 s). ONE rolling backup per kit: <kit>.json.bak (and <kit>.shirt.png.bak when the skull / shirt
+// changed, so the launcher's saved shirt picture is not used any more) - replaced on every later save, so nothing
+// piles up; the game and the launcher only read .json / .shirt.png. The kit stays picked, Mix parts cleared.
+static int g_overKitSel = -1; static DWORD g_overAt = 0;
+static void LibOverwriteKitAction()
+{
+    const LibKit* k = LibKitOf(g_costumeSel);
+    if (!k) { EnhStatus("Pick a kit first"); return; }
+    if (!MixChanged()) { EnhStatus("No Mix parts changes to save"); return; }
+    DWORD now = GetTickCount();
+    if (g_overKitSel != g_costumeSel || now - g_overAt > 4000) {
+        g_overKitSel = g_costumeSel; g_overAt = now;
+        char m[160]; snprintf(m, sizeof(m), "Press again to replace %s", k->display.c_str()); EnhStatus(m);
+        return;
+    }
+    g_overKitSel = -1;
+    bool madeInGame = !_strnicmp(k->rel.c_str(), "Made in game/", 13);
+    std::string js = LibKitJson(k, madeInGame), file = k->file, display = k->display;
+    std::string rel = k->rel, grp, shortName = rel;                       // v1.106: for the name box below
+    { size_t sl = rel.find_last_of('/'); if (sl != std::string::npos) { grp = rel.substr(0, sl); shortName = rel.substr(sl + 1); } }
+    std::string grpShown; for (char ch : grp) grpShown += ch == '/' ? std::string(" / ") : std::string(1, ch);
+    std::string shirtPng = file.substr(0, file.size() - 5) + ".shirt.png";
+    CopyFileW(LibW(file).c_str(), LibW(file + ".bak").c_str(), FALSE);
+    if ((g_mixSkull || g_mixShirt) && LibIsFile(shirtPng))
+        MoveFileExW(LibW(shirtPng).c_str(), LibW(shirtPng + ".bak").c_str(), MOVEFILE_REPLACE_EXISTING);
+    if (!LibWrite(file, js.data(), js.size())) { EnhStatus("Could not save the kit (library folder read-only?)"); Log("costume: could not overwrite %s", file.c_str()); return; }
+    Log("costume: kit %s overwritten with %d Mix parts change(s) (backup %s.bak)", display.c_str(), MixChanged(), file.c_str());
+    snprintf(g_costumeWanted, sizeof(g_costumeWanted), "%s", display.c_str());
+    MixReset(); g_costumeSel = 0; CostumeChanged(true);     // rescan picks the same kit by name
+    EnhMarkDirty();
+    char m[160]; snprintf(m, sizeof(m), "Saved over %s - Done keeps the name, or edit it", display.c_str()); EnhStatus(m);
+    NameEditOpen(file, grpShown, shortName);                // v1.106: the kit's own name, ready to edit
 }
 // v1.59: "More parts" fold inside Mix parts (teeth, hair, strap, holsters - user: they hardly change)
 static int  g_mixMoreOpen = 0;
@@ -8071,6 +12415,129 @@ static void MixMoreLabel()
     else snprintf(g_mixMoreLabel, sizeof(g_mixMoreLabel), "+ More parts (%d)", c);
 }
 static void MixMoreAction() { g_mixMoreOpen = !g_mixMoreOpen; MixMoreLabel(); EnhMarkDirty(); }
+
+// ---- v1.62: kit names typed in the game (user: "Save as new kit" names were "My kit N" only). A name box over the
+// menu: keyboard typing (WM_CHAR from the game window, also Steam + X on the Deck when it types into the game) or the
+// on-screen keyboard with the controller. Renames Kits\<group>\<name>.json (+ .shirt.png); the game picks it by name.
+static bool g_nameEdit = false, g_nameFresh = false, g_nameShift = false;
+static char g_nameBuf[44];
+static std::string g_nameFile, g_nameGroup, g_nameOld;
+static int g_oskSel = 0;
+static SRWLOCK g_nameLock = SRWLOCK_INIT;
+static char g_nameQ[64]; static int g_nameQn = 0;     // chars from the window procedure (8 = delete, 13 = done, 27 = cancel)
+static const char* kOskRows[4] = { "QWERTYUIOP", "ASDFGHJKL-", "ZXCVBNM,.'", "1234567890" };
+static const char* kOskWide[5] = { "Shift", "Space", "Delete", "Done", "Cancel" };
+static void NameQueue(char c)
+{
+    AcquireSRWLockExclusive(&g_nameLock);
+    if (g_nameQn < (int)sizeof(g_nameQ)) g_nameQ[g_nameQn++] = c;
+    ReleaseSRWLockExclusive(&g_nameLock);
+}
+// v1.106 (user: "can the keyboard be prefilled with the same name as the existing kit to make it easy to edit the
+// name instead of having to type or retype the name"): the shown name is EDITED now - keys add at the end, Delete
+// takes the last letter (before, the first key wiped the whole name). prefill = the text shown (default: the name).
+static void NameEditOpen(const std::string& file, const std::string& group, const std::string& name, const char* prefill)
+{
+    g_nameFile = file; g_nameGroup = group; g_nameOld = name;
+    const char* shown = prefill && *prefill ? prefill : name.c_str();
+    strncpy(g_nameBuf, shown, sizeof(g_nameBuf) - 1); g_nameBuf[sizeof(g_nameBuf) - 1] = 0;
+    g_nameFresh = false; g_nameShift = false; g_oskSel = 0;
+    AcquireSRWLockExclusive(&g_nameLock); g_nameQn = 0; ReleaseSRWLockExclusive(&g_nameLock);
+    g_nameEdit = true;
+    Log("costume: name box open for %s", file.c_str());
+}
+static void NameType(char c)
+{
+    if (c < 32 || c > 126 || strchr("\\/:*?\"<>|", c)) return;
+    if (g_nameFresh) { g_nameBuf[0] = 0; g_nameFresh = false; }      // the first key replaces the suggested name
+    size_t n = strlen(g_nameBuf);
+    if (n + 1 >= sizeof(g_nameBuf) || (c == ' ' && (n == 0 || g_nameBuf[n - 1] == ' '))) return;
+    g_nameBuf[n] = c; g_nameBuf[n + 1] = 0;
+}
+static void NameDelete()
+{
+    if (g_nameFresh) { g_nameBuf[0] = 0; g_nameFresh = false; return; }
+    size_t n = strlen(g_nameBuf); if (n) g_nameBuf[n - 1] = 0;
+}
+static void NameEditDone()
+{
+    std::string nm = g_nameBuf;
+    while (!nm.empty() && (nm.back() == ' ' || nm.back() == '.')) nm.pop_back();
+    while (!nm.empty() && nm[0] == ' ') nm.erase(0, 1);
+    if (nm.empty()) { EnhStatus("Type a name first"); return; }
+    g_nameEdit = false;
+    if (nm == g_nameOld) { EnhStatus("Name kept"); return; }
+    std::string dir = g_nameFile.substr(0, g_nameFile.find_last_of('\\'));
+    std::string to = LibJoin(dir, nm + ".json");
+    if (LibIsFile(to) && _stricmp(to.c_str(), g_nameFile.c_str())) { g_nameEdit = true; EnhStatus("A kit with that name exists - type another"); return; }
+    if (!MoveFileW(LibW(g_nameFile).c_str(), LibW(to).c_str())) {
+        Log("costume: rename %s -> %s failed (%lu)", g_nameFile.c_str(), to.c_str(), GetLastError());
+        EnhStatus("Could not rename the kit"); return;
+    }
+    std::string s0 = g_nameFile.substr(0, g_nameFile.size() - 5) + ".shirt.png", s1 = LibJoin(dir, nm + ".shirt.png");
+    if (LibIsFile(s0)) MoveFileW(LibW(s0).c_str(), LibW(s1).c_str());
+    Log("costume: kit renamed %s -> %s", g_nameFile.c_str(), to.c_str());
+    snprintf(g_costumeWanted, sizeof(g_costumeWanted), "%s%s%s", g_nameGroup.c_str(), g_nameGroup.empty() ? "" : " / ", nm.c_str());
+    std::string sk, sh, parts = MixNames(&sk, &sh);        // Mix picks stay with the renamed kit
+    g_costumeSel = 0; CostumeScan(); MixFromNames(parts, sk, sh); LibRefresh();
+    EnhMarkDirty();
+    char m[96]; snprintf(m, sizeof(m), "Named  %s", g_costumeWanted); EnhStatus(m);
+}
+static void NameOskPress()
+{
+    if (g_oskSel < 40) { char c = kOskRows[g_oskSel / 10][g_oskSel % 10];
+        if (c >= 'A' && c <= 'Z') {                     // capital at the start of a word, Shift flips it once
+            size_t n = g_nameFresh ? 0 : strlen(g_nameBuf);
+            bool cap = n == 0 || g_nameBuf[n - 1] == ' '; if (g_nameShift) cap = !cap;
+            if (!cap) c = (char)(c - 'A' + 'a');
+            g_nameShift = false;
+        }
+        NameType(c); return; }
+    switch ((g_oskSel - 40) / 2) {
+    case 0: g_nameShift = !g_nameShift; break;
+    case 1: NameType(' '); break;
+    case 2: NameDelete(); break;
+    case 3: NameEditDone(); break;
+    default: g_nameEdit = false; EnhStatus("Name not changed"); break;
+    }
+}
+// called from EnhUpdate while the name box is open: true = the frame's input was used
+static bool NameEditUpdate(const bool* edge, const bool* dirPulse)
+{
+    char q[64]; int qn;
+    AcquireSRWLockExclusive(&g_nameLock); qn = g_nameQn; memcpy(q, g_nameQ, qn); g_nameQn = 0; ReleaseSRWLockExclusive(&g_nameLock);
+    if (qn) g_kbUsed = true;
+    if (edge[P_SOUTH] || edge[P_EAST] || edge[P_WEST] || edge[P_START]) g_kbUsed = false;
+    for (int i = 0; i < qn && g_nameEdit; ++i) {
+        if (q[i] == 8) NameDelete();
+        else if (q[i] == 13) NameEditDone();
+        else if (q[i] == 27) { g_nameEdit = false; EnhStatus("Name not changed"); }
+        else NameType(q[i]);
+    }
+    if (!g_nameEdit) return true;
+    int r = g_oskSel < 40 ? g_oskSel / 10 : 4, c = g_oskSel < 40 ? g_oskSel % 10 : (g_oskSel - 40);
+    if (dirPulse[0]) r = (r + 4) % 5;
+    if (dirPulse[1]) r = (r + 1) % 5;
+    if (dirPulse[2]) c = r == 4 ? (c / 2 * 2 + 8) % 10 : (c + 9) % 10;
+    if (dirPulse[3]) c = r == 4 ? (c / 2 * 2 + 2) % 10 : (c + 1) % 10;
+    g_oskSel = r == 4 ? 40 + c / 2 * 2 : r * 10 + c;
+    if (edge[P_SOUTH]) NameOskPress();
+    else if (edge[P_EAST]) NameDelete();
+    else if (edge[P_WEST]) NameType(' ');
+    else if (edge[P_START]) NameEditDone();
+    return true;
+}
+static void LibRenameKitAction()
+{
+    const LibKit* k = LibKitOf(g_costumeSel);
+    if (!k) { EnhStatus("Pick a kit first"); return; }
+    std::string rel = k->rel, grp, nm = rel;
+    size_t s = rel.find_last_of('/');
+    if (s != std::string::npos) { grp = rel.substr(0, s); nm = rel.substr(s + 1); }
+    std::string g2;                                                         // display group: "a / b"
+    for (size_t i = 0; i < grp.size(); ++i) g2 += grp[i] == '/' ? std::string(" / ") : std::string(1, grp[i]);
+    NameEditOpen(k->file, g2, nm);
+}
 static void AchRefreshRows();
 static bool g_achGot[kAchCount];
 static bool g_achLoaded = false, g_achFirstRun = false;
@@ -8337,12 +12804,11 @@ static const EnhItem kEnh[] = {
     { 1, "Extended magazine",     EK_TOGGLE, &g_modAllow[3], 0, 1, 1, 0, "Weapons", "AttachExtendedMagazine", "Off = normal magazines on the AK103 / OA-93 / USAS12 / MP5" },
     { 1, "Sound", EK_HEADER, nullptr, 0, 0, 0, 0, nullptr, nullptr, nullptr },
     { 1, "Show song titles",      EK_TOGGLE, &g_devSongNames, 0, 1, 1, 0, "Developer", "SongNames", "'Current song: ...' message when the music changes (console display_music_name)" },
-    { 1, "Slaughter flashback whispers", EK_TOGGLE, &g_whispers, 0, 1, 1, 0, "Beta", "FlashbackWhispers", "Restored: the whispered flashback lines play during Slaughter mode (in the game files, never played by retail). From the next Slaughter mode" },
     { 1, "Photo mode: L3 + R3 in game (X saves the camera to the log)", EK_HEADER, nullptr, 0, 0, 0, 0, nullptr, nullptr, nullptr },
     { 1, "Photo move speed",      EK_FLOAT, &g_photoMoveSpeed, 0.2f, 6.0f, 0.2f, 1, "Photo", "MoveSpeed", "Free camera move speed in metres a second (LB = slow, RB = fast)" },
     { 1, "Photo turn speed",      EK_FLOAT, &g_photoTurnSpeed, 0.2f, 3.0f, 0.1f, 1, "Photo", "TurnSpeed", "Free camera look speed (LB = fine)" },
     { 1, "Photo invert up/down",  EK_TOGGLE, &g_photoInvertY, 0, 1, 1, 0, "Photo", "InvertY", "On = right stick up looks down" },
-    { 1, "Photo true freeze",     EK_TOGGLE, &g_photoTrueFreeze, 0, 1, 1, 0, "Photo", "Freeze", "On = the game stops dead (D-pad right / . = one frame, hold = play). Off = the old slow motion" },
+    { 1, "Photo true freeze",     EK_TOGGLE, &g_photoTrueFreeze, 0, 1, 1, 0, "Photo", "Freeze", "On = the game stops dead (D-pad right = one frame, hold = play). Off = the old slow motion" },
     { 1, "Photo pauses sounds",   EK_TOGGLE, &g_photoPauseSounds, 0, 1, 1, 0, "Photo", "PauseSounds", "On = sound effects and voices pause while photo mode has the game frozen, like the pause screen" },
     { 1, "Developer", EK_HEADER, nullptr, 0, 0, 0, 0, nullptr, nullptr, nullptr },
     { 1, "Developer mode",        EK_TOGGLE, &g_devMode, 0, 1, 1, 0, "Enhancements", "DeveloperMode", "On = the Cheats & Debug tab (console cheats, position save / load, logging) is shown" },
@@ -8364,8 +12830,17 @@ static const EnhItem kEnh[] = {
     { 2, "Wound variation",       EK_TOGGLE, &g_goreVary, 0, 1, 1, 0, "Gore", "WoundVariation", "On = head wounds shift a little each kill. Off = fixed spots" },
     { 2, "Gunfire head gibs",     EK_INT, &g_goreGunHeads, 0, 3, 1, 0, "Gore", "GunfireHeads", "Normal (game: only some guns), Random 50-50, Off, or Critical hits = a head-shot kill with ANY gun can explode the head" },
     { 2, "Critical hit chance %", EK_INT, &g_goreCritPct, 5, 100, 5, 0, "Gore", "CritChance", "With Critical hits: the chance that a head-shot kill explodes the head" },
+    { 2, "Head gib chunks",       EK_INT, &g_headChunks, 0, 4, 1, 0, "Gore", "HeadGibChunks", "Extra chunks thrown with every head gib, like the 2004 Flashback video. 0 = off. From the next gib" },   // v1.63
     { 2, "Blood", EK_HEADER, nullptr, 0, 0, 0, 0, nullptr, nullptr, nullptr },
     { 2, "Special Interrogations & Kills", EK_TOGGLE, &g_envKillBlood, 0, 1, 1, 0, "Gore", "EnvKillBlood", "One switch for ALL the blood and gore the Extended Cut adds to the special (environmental) interrogations and quick kills. On (Extended) = our changes (so far: meat hook marks, spray, drip and pool; semi trailer kick and press blood; casket, propeller and fridge blood). Off (Original) = the game's own blood. From the next kill" },
+    { 2, "Gunfire blood on walls", EK_TOGGLE, &g_gunWall, 0, 1, 1, 0, "Gore", "GunfireWallBlood", "On (Extended) = a shot that hits an enemy sprays blood on the wall, floor or object behind him along the bullet, with a few drops below. Off (Original) = the game's own (on PC only bullet holes and drops). Works right away" },   // v1.118
+    { 2, "Gun interrogation pool", EK_TOGGLE, &g_gunPool, 0, 1, 1, 0, "Gore", "GunInterrogationPool", "A dark blood pool spreads under the head after a gun-to-head interrogation kill, like the 2004 Flashback video. From the next kill" },   // v1.63
+    { 2, "Head pop splatter",     EK_TOGGLE, &g_headSplatter, 0, 1, 1, 0, "Gore", "HeadPopSplatter", "On = most of a head pop's blood drops fall at once around where the head popped, a little on the neck. Off = the game's own drops, which follow the body down and pile up at the neck. From the next gib" },   // v1.66
+#ifndef EC_RELEASE   // release 0.4.0: not in this release
+    { 2, "Death variety",         EK_TOGGLE, &g_deathVariety, 0, 1, 1, 0, "Gore", "DeathVariety", "Each body falls its own way: the game's death, the death animation only, a ragdoll at once, or the animation then a ragdoll at a random moment. A dying body that touches a wall goes limp right away (no sliding through it). Special interrogations, environment kills and hostages keep theirs" },   // v1.76
+#endif
+    { 2, "Stump keeps bleeding",  EK_TOGGLE, &g_stumpBleed, 0, 1, 1, 0, "Gore", "StumpBleed", "After a head pop, once the body has come to rest a few blood drops fall from the neck and splat on the floor. From the next gib" },   // v1.70
+    { 2, "Gib pieces bleed",      EK_TOGGLE, &g_pieceBlood, 0, 1, 1, 0, "Gore", "GibPieceBlood", "Flying gib pieces and chunks drip blood on the ground and leave a splat where they land. From the next gib" },   // v1.66
     { 2, "Blood on clothes",      EK_TOGGLE, &g_goreClothes, 0, 1, 1, 0, "Gore", "BloodOnClothes", "After a head gib: blood on the chest, a shoulder and the upper back" },
     { 2, "Quick-kill wounds",     EK_TOGGLE, &g_goreKillWounds, 0, 1, 1, 0, "Gore", "KillWounds", "Knife / bash quick kills: 2+ blood marks at the right spots" },
     { 2, "Quick-kill blood layers", EK_INT, &g_decalLayers, 1, 4, 1, 0, "Settings", "DecalLayers", "1 = normal, 2-4 = bloodier (needs the 4 MB decal exe)" },
@@ -8379,14 +12854,22 @@ static const EnhItem kEnh[] = {
     { 3, "Screen", EK_HEADER, nullptr, 0, 0, 0, 0, nullptr, nullptr, nullptr },
     { 3, "Black & white kill effects", EK_INT, &g_bwFilter, 0, 2, 1, 0, "Display", "BlackWhite", "Black & white screen when an environment interrogation kills. On / Off = this setting wins over other mods (ermaccer's PunisherPlugin has its own switch). Game / other mods = let them decide. Works right away" },
     { 3, "Black & white Slaughter mode", EK_INT, &g_bwSlaughter, 0, 2, 1, 0, "Display", "BlackWhiteSlaughter", "Black & white screen in Slaughter mode. On / Off = this setting wins over other mods. Game / other mods = let them decide. Works right away" },
-    { 3, "Shadow distance (m)",   EK_INT, &g_shadowDist, 5, 40, 1, 0, "Display", "ShadowDistance", "How far from the camera Frank and others get a real shadow (further = the faint round one). Game = 5. Raise it for a wide FOV or a far camera. Works right away" },
-    { 3, "Level memory MB (restart)", EK_INT, &g_levelPoolMB, 0, 256, 32, 0, "Settings", "LevelPoolMB", "0 = the game's 32.5 MB per level. More = room for smooth blacks / HD textures (a level that does not fit hangs on loading). Default 128. Used the next time the game starts" },
     { 3, "Windowed (restart)",    EK_TOGGLE, &g_windowed, 0, 1, 1, 0, "Display", "Windowed", "Run in a window instead of full screen (the PC demo 1.00 had it). Not for the Steam Deck. Used the next time the game starts" },
     { 3, "Resolution (restart)",  EK_INT, &g_resIdx, 0, 10, 1, 0, "Display", "Resolution", "Saved to the Widescreen Fix ini. Used the next time the game starts" },
+    { 3, "Performance", EK_HEADER, nullptr, 0, 0, 0, 0, nullptr, nullptr, nullptr },   // v1.168
+    { 3, "Frame cap",             EK_INT, &g_frameCap, 0, 4, 1, 0, "Display", "FrameCap", "Highest frame rate. Off = the game's own (up to 120). Lower = less heat, fan noise and battery; 50 / 40 / 30 also give steadier frames when 60 is not held. On the Deck in Gaming Mode you can use Steam's limit instead. Works right away" },
+    { 3, "Shadow distance (m)",   EK_INT, &g_shadowDist, 5, 40, 1, 0, "Display", "ShadowDistance", "How far from the camera Frank and others get a real shadow (further = the faint round one). Game = 5. Raise it for a wide FOV or a far camera. Works right away" },
+    { 3, "Bodies kept",           EK_INT, &g_bodiesKept, 0, 3, 1, 0, "Gore", "BodiesKept", "How many dead bodies stay on screen. Game = the oldest fades once more than 10 are drawn. More bodies = more to draw in big fights. All = they stay for the whole level. Works right away" },   // v1.168
+    { 3, "Level memory MB (restart)", EK_INT, &g_levelPoolMB, 0, 256, 32, 0, "Settings", "LevelPoolMB", "0 = the game's 32.5 MB per level. More = room for smooth blacks / HD textures (a level that does not fit hangs on loading). Default 128. Used the next time the game starts" },
     { 4, "Restart the game after a change", EK_HEADER, nullptr, 0, 0, 0, 0, nullptr, nullptr, nullptr },
     { 4, "2004 dives (dive to slide)", EK_TOGGLE, &g_betaDives, 0, 1, 1, 0, "Beta", "Dives", "On = PS2-demo dives for all weapons. Off = final dives (roll). Restart the game to apply" },
     { 4, "Rifle door kick",       EK_TOGGLE, &g_betaKick, 0, 1, 1, 0, "Beta", "RifleDoorKick", "On = cut kick while holding a rifle (PS2 demo). Restart the game to apply" },
     { 4, "Works right away", EK_HEADER, nullptr, 0, 0, 0, 0, nullptr, nullptr, nullptr },
+    { 4, "Beta interrogation",    EK_TOGGLE, &g_betaInterrog, 0, 1, 1, 0, "Beta", "Interrogation2004", "2004 style (press shots): no meter. Hurt him enough to break him, without killing him - keep him badly hurt for 3 s. Threat interrogations (gun tension, wood chipper, railings) keep the game's fear rule, just without the meter. Works right away" },   // v1.69
+#ifndef EC_RELEASE   // release 0.4.0: not in this release
+    { 4, "2004 pistol Slaughter", EK_TOGGLE, &g_psBeta, 0, 1, 1, 0, "Beta", "PistolSlaughter2004", "TEST. The cut 2004 Slaughter Mode rebuilt: with DUAL PISTOLS out, the Slaughter button starts it instead of the knives. Each gun locks its own enemy (red reticles), Frank turns and aims both arms, slow motion, no ammo used, the meter runs down. Other weapons keep the knife mode" },   // v1.82
+#endif
+    { 4, "2004 crosshair",        EK_TOGGLE, &g_reticle2004, 0, 1, 1, 0, "Beta", "Reticle2004", "The early crosshair from the 2004 footage (the cut pistol Slaughter Mode reticle, still in the game files) instead of the circle, for every gun. Works right away" },   // v1.77
     { 4, "Always play flashbacks", EK_TOGGLE, &g_alwaysFlashbacks, 0, 1, 1, 0, "Beta", "AlwaysFlashbacks", "Flashbacks you already unlocked play again (during an interrogation of a thug from that flashback's gang, once per level, like the first time). Your Extras gallery is not changed" },
     { 4, "Early dev HUD: health + slaughter", EK_TOGGLE, &g_hud2004, 0, 1, 1, 0, "Beta", "Hud2004", "Josh Nizzi dev grabs: the dev skull, faint-framed dingy blue health + solid grey bar (slaughter fills red). Needs the early development HUD mini.vpp. Works right away" },
     { 4, "Early dev HUD: weapons", EK_TOGGLE, &g_hud2004Wep, 0, 1, 1, 0, "Beta", "Hud2004Weapons", "Dev brackets, the dev M16, every weapon in the dev surface, 7-segment clip + reserve numbers, no small holstered picture. Needs the early development HUD mini.vpp. Works right away" },
@@ -8398,32 +12881,39 @@ static const EnhItem kEnh[] = {
     { 4, "2004 hostage icon (target)", EK_TOGGLE, &g_betaTargetIcon, 0, 1, 1, 0, "Beta", "TargetHostageIcon", "Human-shield HUD icon becomes the 2004 target cutout. Needs the HUD icons mini.vpp. Works right away" },
     { 4, "2004 enemy health bar", EK_TOGGLE, &g_betaLifebar, 0, 1, 1, 0, "Beta", "Lifebar2004", "Enemy health bar in the striped 2004 style, standing upright beside the enemy. Needs the HUD icons mini.vpp. Works right away" },
     { 4, "Gun tension camera",    EK_INT,   &g_gunCam, 0, 3, 1, 0, "Settings", "GunInterrogationCamera", "Retail / over-the-shoulder + front / Beta (the PS2-demo original) + front / Beta only. From the next gun interrogation" },   // v1.08: moved from Gameplay (user)
+    { 4, "Custom interrogation cameras", EK_TOGGLE, &g_envCams, 0, 1, 1, 0, "Settings", "CustomInterrogationCameras", "On = Extended Cut's own angle for the prison noose, plus any you saved yourself (ExtendedCut_cameras.ini, yours win). Save one: photo mode during the interrogation, X. Hold Back 1 s = remove. Off = the game's cameras (Retail)" },   // v1.127
     { 6, "Punisher's costume", EK_HEADER, nullptr, 0, 0, 0, 0, nullptr, nullptr, nullptr },
     { 6, "Outfit",                EK_INT, &g_outfit, 0, 2, 1, 0, "Costume", "Outfit", "Level's own = what each level gives him. Trench coat / T-shirt = that outfit in every level (cutscenes keep the level's own). From the next level or checkpoint load" },
+    { 6, "Coat length",           EK_INT, &g_coatLen, 0, 4, 1, 0, "Costume", "CoatLength", "For every kit that has no coat length of its own (Mix parts -> Coat length sets one per kit). Retail = the long trench coat. Jacket = the coat cut short (a leather jacket). 2004 Beta = the longer coat from the 2004 footage (near the ankles). Changes at once" },   // v1.155 / v1.156: live
+    { 6, "Prison & jungle levels", EK_INT, &g_pjOwn, 0, 1, 1, 0, "Costume", "PrisonJungleOwn", "Keep their own = in the prison and jungle levels he wears the game's prison / jungle outfit (no outfit or costume change there). Use my outfit = the Outfit and Costume above apply there too. From the next level or checkpoint load" },
     { 6, "Costume",               EK_INT, &g_costumeSel, 0, 0, 1, 0, nullptr, nullptr, "Every kit in your Costume Library (Group / Name). Left / right = next kit - he changes RIGHT AWAY. The first use of a picture converts it once (about a second), then it loads from the cache. Level files = what the level files carry" },
     { 6, "In-game skulls",        EK_INT, &g_costumeSkulls, 0, 1, 1, 0, "Costume", "Skulls", "Follow costume = the skulls on the HUD, over enemies, at hotspots and in the menus change with the picked costume (when its folder has skulls; Costume Launcher 0.9.26+). Keep Apply's = the skulls the launcher's Apply wrote. Changes at once" },
+    { 6, "Health bar skull",      EK_INT, &g_costumeHudSkull, 0, 1, 1, 0, "Costume", "HudSkull", "Follow costume = the small skull on the health bar (and next to the score - the game uses one picture for both) changes with the costume, like the other skulls. Retail = it always stays the game's own. Changes at once" },   // v1.139
     { 6, "Reload costume files",  EK_ACTION, (void*)CostumeReloadAction, 0, 0, 0, 0, nullptr, nullptr, "Reads your Costume Library again (kits, parts, skulls you added or changed in the launcher) and shows the picked kit at once" },
     { 6, "Mix parts", EK_HEADER, nullptr, 0, 0, 0, 0, nullptr, nullptr, nullptr },   // v1.58: changes on top of the picked kit
-    { 6, "Skull",                 EK_INT, &g_mixSkull, 0, 0, 1, 0, nullptr, nullptr, "The skull on the skull shirt (Shirt Front = None). Any skull in your Costume Library > Skulls. * = changed from the kit. No skull = the plain shirt background. Also the in-game skulls when they follow the costume. Fine-tune the fit in the launcher" },
-    { 6, "Shirt background",      EK_INT, &g_mixShirt, 0, 0, 1, 0, nullptr, nullptr, "The shirt under the skull (Costume Library > Shirt Backgrounds), for the skull shirt (Shirt Front = None). * = changed from the kit" },
-    { 6, g_mixLabel[0],  EK_INT, &g_mixSel[0],  0, 0, 1, 0, nullptr, nullptr, "One part of the costume (Costume Library > Parts). Left / right = the other styles in that folder. * = changed from the kit (X = back to the kit's). Every part shows in every level: set the T-shirt and the coat parts once, the kit is ready for both. Shirt Front None = the skull shirt (Skull + Shirt background)" },
-    { 6, g_mixLabel[1],  EK_INT, &g_mixSel[1],  0, 0, 1, 0, nullptr, nullptr, "One part of the costume (Costume Library > Parts). Left / right = the other styles in that folder. * = changed from the kit (X = back to the kit's). Every part shows in every level: set the T-shirt and the coat parts once, the kit is ready for both. Shirt Front None = the skull shirt (Skull + Shirt background)" },
-    { 6, g_mixLabel[2],  EK_INT, &g_mixSel[2],  0, 0, 1, 0, nullptr, nullptr, "One part of the costume (Costume Library > Parts). Left / right = the other styles in that folder. * = changed from the kit (X = back to the kit's). Every part shows in every level: set the T-shirt and the coat parts once, the kit is ready for both. Shirt Front None = the skull shirt (Skull + Shirt background)" },
-    { 6, g_mixLabel[3],  EK_INT, &g_mixSel[3],  0, 0, 1, 0, nullptr, nullptr, "One part of the costume (Costume Library > Parts). Left / right = the other styles in that folder. * = changed from the kit (X = back to the kit's). Every part shows in every level: set the T-shirt and the coat parts once, the kit is ready for both. Shirt Front None = the skull shirt (Skull + Shirt background)" },
-    { 6, g_mixLabel[4],  EK_INT, &g_mixSel[4],  0, 0, 1, 0, nullptr, nullptr, "One part of the costume (Costume Library > Parts). Left / right = the other styles in that folder. * = changed from the kit (X = back to the kit's). Every part shows in every level: set the T-shirt and the coat parts once, the kit is ready for both. Shirt Front None = the skull shirt (Skull + Shirt background)" },
-    { 6, g_mixLabel[5],  EK_INT, &g_mixSel[5],  0, 0, 1, 0, nullptr, nullptr, "One part of the costume (Costume Library > Parts). Left / right = the other styles in that folder. * = changed from the kit (X = back to the kit's). Every part shows in every level: set the T-shirt and the coat parts once, the kit is ready for both. Shirt Front None = the skull shirt (Skull + Shirt background)" },
-    { 6, g_mixLabel[6],  EK_INT, &g_mixSel[6],  0, 0, 1, 0, nullptr, nullptr, "One part of the costume (Costume Library > Parts). Left / right = the other styles in that folder. * = changed from the kit (X = back to the kit's). Every part shows in every level: set the T-shirt and the coat parts once, the kit is ready for both. Shirt Front None = the skull shirt (Skull + Shirt background)" },
-    { 6, g_mixLabel[7],  EK_INT, &g_mixSel[7],  0, 0, 1, 0, nullptr, nullptr, "One part of the costume (Costume Library > Parts). Left / right = the other styles in that folder. * = changed from the kit (X = back to the kit's). Every part shows in every level: set the T-shirt and the coat parts once, the kit is ready for both. Shirt Front None = the skull shirt (Skull + Shirt background)" },
-    { 6, g_mixLabel[8],  EK_INT, &g_mixSel[8],  0, 0, 1, 0, nullptr, nullptr, "One part of the costume (Costume Library > Parts). Left / right = the other styles in that folder. * = changed from the kit (X = back to the kit's). Every part shows in every level: set the T-shirt and the coat parts once, the kit is ready for both. Shirt Front None = the skull shirt (Skull + Shirt background)" },
-    { 6, g_mixLabel[9],  EK_INT, &g_mixSel[9],  0, 0, 1, 0, nullptr, nullptr, "One part of the costume (Costume Library > Parts). Left / right = the other styles in that folder. * = changed from the kit (X = back to the kit's). Every part shows in every level: set the T-shirt and the coat parts once, the kit is ready for both. Shirt Front None = the skull shirt (Skull + Shirt background)" },
-    { 6, g_mixLabel[10], EK_INT, &g_mixSel[10], 0, 0, 1, 0, nullptr, nullptr, "One part of the costume (Costume Library > Parts). Left / right = the other styles in that folder. * = changed from the kit (X = back to the kit's). Every part shows in every level: set the T-shirt and the coat parts once, the kit is ready for both. Shirt Front None = the skull shirt (Skull + Shirt background)" },
-    { 6, g_mixLabel[11], EK_INT, &g_mixSel[11], 0, 0, 1, 0, nullptr, nullptr, "One part of the costume (Costume Library > Parts). Left / right = the other styles in that folder. * = changed from the kit (X = back to the kit's). Every part shows in every level: set the T-shirt and the coat parts once, the kit is ready for both. Shirt Front None = the skull shirt (Skull + Shirt background)" },
-    { 6, g_mixLabel[12], EK_INT, &g_mixSel[12], 0, 0, 1, 0, nullptr, nullptr, "One part of the costume (Costume Library > Parts). Left / right = the other styles in that folder. * = changed from the kit (X = back to the kit's). Every part shows in every level: set the T-shirt and the coat parts once, the kit is ready for both. Shirt Front None = the skull shirt (Skull + Shirt background)" },
-    { 6, g_mixLabel[13], EK_INT, &g_mixSel[13], 0, 0, 1, 0, nullptr, nullptr, "One part of the costume (Costume Library > Parts). Left / right = the other styles in that folder. * = changed from the kit (X = back to the kit's). Every part shows in every level: set the T-shirt and the coat parts once, the kit is ready for both. Shirt Front None = the skull shirt (Skull + Shirt background)" },
-    { 6, g_mixLabel[14], EK_INT, &g_mixSel[14], 0, 0, 1, 0, nullptr, nullptr, "One part of the costume (Costume Library > Parts). Left / right = the other styles in that folder. * = changed from the kit (X = back to the kit's). Every part shows in every level: set the T-shirt and the coat parts once, the kit is ready for both. Shirt Front None = the skull shirt (Skull + Shirt background)" },
-    { 6, g_mixLabel[15], EK_INT, &g_mixSel[15], 0, 0, 1, 0, nullptr, nullptr, "One part of the costume (Costume Library > Parts). Left / right = the other styles in that folder. * = changed from the kit (X = back to the kit's). Every part shows in every level: set the T-shirt and the coat parts once, the kit is ready for both. Shirt Front None = the skull shirt (Skull + Shirt background)" },
-    { 6, g_mixMoreLabel,        EK_ACTION, (void*)MixMoreAction, 0, 0, 0, 0, nullptr, nullptr, "A: show / hide the parts that hardly change (teeth, hair, strap, holsters)" },   // v1.59
-    { 6, "Save as new kit",       EK_ACTION, (void*)LibSaveKitAction, 0, 0, 0, 0, nullptr, nullptr, "Saves the kit + your Mix parts changes as a new kit (Costume Library > Kits > Made in game > My kit N). The launcher sees it too. It is picked right away" },
+    { 6, "Skull",                 EK_INT, &g_mixSkull, 0, 0, 1, 0, nullptr, nullptr, "The skull printed on the skull shirt. Also the skulls on the HUD" },
+    { 6, "Shirt background",      EK_INT, &g_mixShirt, 0, 0, 1, 0, nullptr, nullptr, "The shirt colour under the skull" },
+    { 6, g_mixLabel[0],  EK_INT, &g_mixSel[0],  0, 0, 1, 0, nullptr, nullptr, "Left / right: other styles.  * = changed.  X = back to the kit's" },
+    { 6, g_mixLabel[1],  EK_INT, &g_mixSel[1],  0, 0, 1, 0, nullptr, nullptr, "Left / right: other styles.  * = changed.  X = back to the kit's" },
+    { 6, g_mixLabel[2],  EK_INT, &g_mixSel[2],  0, 0, 1, 0, nullptr, nullptr, "Left / right: other styles.  * = changed.  X = back to the kit's" },
+    { 6, g_mixLabel[3],  EK_INT, &g_mixSel[3],  0, 0, 1, 0, nullptr, nullptr, "Left / right: other styles.  * = changed.  X = back to the kit's" },
+    { 6, g_mixLabel[4],  EK_INT, &g_mixSel[4],  0, 0, 1, 0, nullptr, nullptr, "Left / right: other styles.  * = changed.  X = back to the kit's" },
+    { 6, g_mixLabel[5],  EK_INT, &g_mixSel[5],  0, 0, 1, 0, nullptr, nullptr, "Left / right: other styles.  * = changed.  X = back to the kit's" },
+    { 6, g_mixLabel[6],  EK_INT, &g_mixSel[6],  0, 0, 1, 0, nullptr, nullptr, "Left / right: other styles.  * = changed.  X = back to the kit's" },
+    { 6, g_mixLabel[7],  EK_INT, &g_mixSel[7],  0, 0, 1, 0, nullptr, nullptr, "Left / right: other styles.  * = changed.  X = back to the kit's" },
+    { 6, g_mixLabel[8],  EK_INT, &g_mixSel[8],  0, 0, 1, 0, nullptr, nullptr, "Left / right: other styles.  * = changed.  X = back to the kit's" },
+    { 6, g_mixLabel[9],  EK_INT, &g_mixSel[9],  0, 0, 1, 0, nullptr, nullptr, "Left / right: other styles.  * = changed.  X = back to the kit's" },
+    { 6, g_mixLabel[10], EK_INT, &g_mixSel[10], 0, 0, 1, 0, nullptr, nullptr, "Left / right: other styles.  * = changed.  X = back to the kit's" },
+    { 6, g_mixLabel[11], EK_INT, &g_mixSel[11], 0, 0, 1, 0, nullptr, nullptr, "Left / right: other styles.  * = changed.  X = back to the kit's" },
+    { 6, g_mixLabel[12], EK_INT, &g_mixSel[12], 0, 0, 1, 0, nullptr, nullptr, "Left / right: other styles.  * = changed.  X = back to the kit's" },
+    { 6, g_mixLabel[13], EK_INT, &g_mixSel[13], 0, 0, 1, 0, nullptr, nullptr, "Left / right: other styles.  * = changed.  X = back to the kit's" },
+    { 6, g_mixLabel[14], EK_INT, &g_mixSel[14], 0, 0, 1, 0, nullptr, nullptr, "Left / right: other styles.  * = changed.  X = back to the kit's" },
+    { 6, g_mixLabel[15], EK_INT, &g_mixSel[15], 0, 0, 1, 0, nullptr, nullptr, "Left / right: other styles.  * = changed.  X = back to the kit's" },
+    { 6, "  Coat length",         EK_INT, &g_mixCoat, 0, 5, 1, 0, nullptr, nullptr, "This kit's coat length. Saved into the kit with Save over this kit / Save as new kit. Unchanged = the kit's own, or the Coat length above when the kit has none.  * = changed.  X = back to the kit's" },   // v1.157
+    { 6, g_mixMoreLabel,        EK_ACTION, (void*)MixMoreAction, 0, 0, 0, 0, nullptr, nullptr, "Teeth, hair, strap and holsters" },   // v1.59
+    { 6, "Save as new kit",       EK_ACTION, (void*)LibSaveKitAction, 0, 0, 0, 0, nullptr, nullptr, "Saves this kit with your changes as a new kit (Made in game)" },
+    { 6, "Save over this kit",    EK_ACTION, (void*)LibOverwriteKitAction, 0, 0, 0, 0, nullptr, nullptr, "Writes your Mix parts changes into this kit itself (press twice). Keeps one backup of the old version (.bak, replaced each time)" },   // v1.71
+    { 6, "Rename kit",            EK_ACTION, (void*)LibRenameKitAction, 0, 0, 0, 0, nullptr, nullptr, "Type a new name for this kit" },   // v1.62
     { 6, "Weapon Skin", EK_HEADER, nullptr, 0, 0, 0, 0, nullptr, nullptr, nullptr },   // v1.46 (user): from Gameplay
     { 6, "Colt .45",              EK_INT, &g_blackColt, 0, 1, 1, 0, "Weapons", "BlackColt", "The Punisher's own Colt .45s (one or two, HUD and pickup picture too); enemies keep the game's Colt. Original = the game's silver Colt. 04 Movie = black with silver details and the gold medallion. Works right away" },
     { 7, "Achievements",          EK_TOGGLE, &g_achOn, 0, 1, 1, 0, "Achievements", "Enabled", "On = unlock achievements while you play (pop-up + this page). Your game save is not changed" },
@@ -8450,6 +12940,7 @@ static const EnhItem kEnh[] = {
     { 5, "Slaughter meter full",  EK_TOGGLE, &g_devSlaughter, 0, 1, 1, 0, "Developer", "SlaughterCheat", "Slaughter Mode meter always full (console slaughter_cheat)" },
     { 5, "Unlimited env. kills",  EK_TOGGLE, &g_devUnlimitedEnv, 0, 1, 1, 0, "Developer", "UnlimitedEnvActions", "Environment interrogations AND environment quick kills (fryer, stove, fuse box ...) can be used again" },
     { 5, "No enemy respawn",      EK_TOGGLE, &g_devNoRespawn, 0, 1, 1, 0, "Developer", "NoRespawn", "Enemy spawners stop making new enemies (console no_respawn)" },
+    { 5, "No ragdolls",           EK_TOGGLE, &g_devNoRagdoll, 0, 1, 1, 0, "Developer", "NoRagdolls", "Bodies only play their death animations, no physics (the Xbox developer console's Use_ragdoll switch). For comparing. From the next death" },   // v1.70
     { 5, "Big head mode",         EK_TOGGLE, &g_devBigHead, 0, 1, 1, 0, "Developer", "BigHead", "Everyone's head x2.5 (console Big_head_mode). Works right away" },
     { 5, "Slow motion",           EK_FLOAT, &g_devSlowmo, 1.0f, 4.0f, 0.25f, 2, "Developer", "Slowmo", "1.00 = normal speed, bigger = slower (console slowmo). Quick kills reset it" },
     { 5, "Testing", EK_HEADER, nullptr, 0, 0, 0, 0, nullptr, nullptr, nullptr },
@@ -8504,7 +12995,7 @@ static bool  EnhRowShown(int i)
 {
     const EnhItem& it = kEnh[i];
     bool mixHeader = it.kind == EK_HEADER && !strcmp(it.label, "Mix parts");
-    bool mixRow = it.ptr == &g_mixSkull || it.ptr == &g_mixShirt || it.ptr == (void*)LibSaveKitAction || it.ptr == (void*)MixMoreAction || MixIsPartRow(it);
+    bool mixRow = it.ptr == &g_mixSkull || it.ptr == &g_mixShirt || it.ptr == &g_mixCoat || it.ptr == (void*)LibSaveKitAction || it.ptr == (void*)LibOverwriteKitAction || it.ptr == (void*)LibRenameKitAction || it.ptr == (void*)MixMoreAction || MixIsPartRow(it);
     if (!mixHeader && !mixRow) return true;
     if (!LibOn() || g_costumeSel <= 0) return false;
     if (MixIsPartRow(it)) {                         // v1.59: every part in every level (user: kits are set up for both outfits)
@@ -8522,8 +13013,11 @@ static int   EnhVisible(int page, int* out)
     int n = 0;
     // v1.59: Mix parts rows in the author's order - Skull + Shirt background right under Shirt Front, "More parts" before the
     // first minor part (they sit elsewhere in kEnh; emitted inline here)
-    int front = MixFrontPart(), iSkull = -1, iShirt = -1, iMore = -1, firstMinor = -1;
+    int front = MixFrontPart(), iSkull = -1, iShirt = -1, iMore = -1, firstMinor = -1, iCoat = -1, coatPart = -1;
+    for (size_t j = 0; j < g_libParts.size() && j < (size_t)kMixMax; ++j)   // v1.157: Coat length right under the coat part
+        for (auto& s : g_libParts[j].slots) if (s.first == 2 && s.second == 6) { coatPart = (int)j; break; }
     for (int i = 0; i < kEnhCount; ++i) {
+        if (kEnh[i].ptr == &g_mixCoat) iCoat = i;
         if (kEnh[i].ptr == &g_mixSkull) iSkull = i; else if (kEnh[i].ptr == &g_mixShirt) iShirt = i;
         else if (kEnh[i].ptr == (void*)MixMoreAction) iMore = i;
     }
@@ -8538,11 +13032,13 @@ static int   EnhVisible(int page, int* out)
         if (kEnh[i].page != page) continue;
         if (front >= 0 && (i == iSkull || i == iShirt)) continue;
         if (firstMinor >= 0 && i == iMore) continue;
+        if (coatPart >= 0 && i == iCoat) continue;
         if (MixIsPartRow(kEnh[i])) {
             int j = (int)((int*)kEnh[i].ptr - g_mixSel);
             if (j == firstMinor && iMore >= 0) add(iMore);
             add(i);
             if (j == front) { if (iSkull >= 0) add(iSkull); if (iShirt >= 0) add(iShirt); }
+            if (j == coatPart && iCoat >= 0) add(iCoat);
             continue;
         }
         add(i);
@@ -8561,7 +13057,7 @@ static void  EnhStateLoad()
     char buf[128];
     int last = -1;                                  // default: the first section of each tab open, the rest closed
     for (int i = 0; i < kEnhCount; ++i) if (kEnh[i].kind == EK_HEADER) { g_secOpen[i] = kEnh[i].page != last; last = kEnh[i].page; }
-    GetPrivateProfileStringA("Enhancements", "MenuSections3", "", buf, sizeof(buf), ini);   // v1.46: MenuSections2 (headers moved: Weapon Skin); v1.16: new key (the Costume tab moved headers; the old OpenSections order is ignored once)
+    GetPrivateProfileStringA("Enhancements", "MenuSections4", "", buf, sizeof(buf), ini);   // v1.169: MenuSections4 (v1.168 added the Performance header, the old order would shift); v1.46: MenuSections2 (headers moved: Weapon Skin); v1.16: new key (the Costume tab moved headers; the old OpenSections order is ignored once)
     if (buf[0]) {                                   // one 0 / 1 per header, in table order
         int k = 0;
         for (int i = 0; i < kEnhCount; ++i) if (kEnh[i].kind == EK_HEADER) {
@@ -8588,7 +13084,8 @@ static void  EnhStateSave()
     char buf[128]; int k = 0;
     for (int i = 0; i < kEnhCount && k < 120; ++i) if (kEnh[i].kind == EK_HEADER) buf[k++] = g_secOpen[i] ? '1' : '0';
     buf[k] = 0;
-    WritePrivateProfileStringA("Enhancements", "MenuSections3", buf, ini);   // v1.58: + Mix parts header
+    WritePrivateProfileStringA("Enhancements", "MenuSections4", buf, ini);   // v1.169: key 4; v1.58: + Mix parts header
+    WritePrivateProfileStringA("Enhancements", "MenuSections3", nullptr, ini);   // v1.169: drop the old key
     char v[16]; snprintf(v, sizeof(v), "%d", g_enhPage);
     WritePrivateProfileStringA("Enhancements", "MenuTab", v, ini);
     WritePrivateProfileStringA("Enhancements", "MixMoreParts", g_mixMoreOpen ? "1" : "0", ini);   // v1.59
@@ -8606,6 +13103,8 @@ static const char* EnhNeeds(const EnhItem& it)    // a row whose file is missing
         gl = H04Find("ws_m16_gl.tga") >= 0;       tgt = H04Find("ws_target_cutout.tga") >= 0;
     }
     if ((it.ptr == &g_hud2004 || it.ptr == &g_hud2004Wep) && !h04) return "Needs the early development HUD mini.vpp - not installed";
+    if (it.ptr == &g_outfit && g_outfitMissing && g_outfit != 0)   // v1.167 (Reddit: installer closed before "outfits")
+        return "Outfit files not installed - run Install.exe again and choose 1 (Install). Until then: Level's own";
     if (it.ptr == &g_betaLifebar && !life)    return "Needs the HUD icons mini.vpp - not installed";
     if (it.ptr == &g_hudM16GL && !gl)         return "Needs the HUD icons mini.vpp - not installed";
     if (it.ptr == &g_betaTargetIcon && !tgt)  return "Needs the HUD icons mini.vpp - not installed";
@@ -8636,11 +13135,11 @@ static void GorePreset(int heads, int vary, int gun, int crit, int clothes, int 
 //   Uncut = what the Gore Patch + the other plugins uncensored (ermaccer: no B&W on kills, no negative points;
 //           gore-patched exe: exploding heads), nothing of ours
 //   Extended Cut = Uncut + all of ours, as brutal as it gets
-struct PresetVals { int score, bw, bwSl, gunCam, stumps, envBlood, heads, vary, gun, crit, clothes, kw, layers, world, bullet; };
+struct PresetVals { int score, bw, bwSl, gunCam, stumps, envBlood, heads, vary, gun, crit, clothes, kw, layers, world, bullet, pool, chunks, splat, bleed, stump, death, wall, cams; };
 static const PresetVals kPresets[3] = {
-    { 1, 1, 1, 0, 0, 0, 0, 0, 0, 25, 0, 0, 1, 0, 0 },     // Original (Retail)
-    { 2, 0, 1, 0, 0, 0, 2, 0, 0, 25, 0, 0, 1, 0, 0 },     // Uncut
-    { 3, 0, 1, 1, 2, 1, 2, 1, 3, 60, 1, 1, 4, 2, 2 },     // Extended Cut
+    { 1, 1, 1, 0, 0, 0, 0, 0, 0, 25, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },     // Original (Retail) (v1.127: + custom interrogation cameras)
+    { 2, 0, 1, 0, 0, 0, 2, 0, 0, 25, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },     // Uncut
+    { 3, 0, 1, 1, 2, 1, 2, 1, 3, 60, 1, 1, 4, 2, 2, 1, 3, 1, 1, 1, 1, 1, 1 },     // Extended Cut (v1.118: + gunfire wall blood) (v1.63: + gun interrogation pool, 3 head gib chunks; v1.66: splatter, bleeding pieces)
 };
 static int PresetActive()   // 0..2, or -1 = Custom
 {
@@ -8650,7 +13149,7 @@ static int PresetActive()   // 0..2, or -1 = Custom
             g_goreStumps == v.stumps && g_envKillBlood == v.envBlood && g_goreHeads == v.heads && g_goreVary == v.vary &&
             g_goreGunHeads == v.gun && (v.gun != 3 || g_goreCritPct == v.crit) && g_goreClothes == v.clothes &&
             g_goreKillWounds == v.kw && g_decalLayers == v.layers && g_goreWorld == v.world && g_goreBullet == v.bullet &&
-            g_tablesSel == k) return k;
+            g_gunPool == v.pool && g_headChunks == v.chunks && g_headSplatter == v.splat && g_pieceBlood == v.bleed && g_stumpBleed == v.stump && g_deathVariety == v.death && g_gunWall == v.wall && g_envCams == v.cams && g_tablesSel == k) return k;
     }
     return -1;
 }
@@ -8658,7 +13157,7 @@ static void PresetApply(int k)
 {
     const PresetVals& v = kPresets[k];
     g_interKillScore = v.score; g_bwFilter = v.bw; g_bwSlaughter = v.bwSl; g_gunCam = v.gunCam;
-    g_goreStumps = v.stumps; g_envKillBlood = v.envBlood;
+    g_goreStumps = v.stumps; g_envKillBlood = v.envBlood; g_gunPool = v.pool; g_headChunks = v.chunks; g_headSplatter = v.splat; g_pieceBlood = v.bleed; g_stumpBleed = v.stump; g_deathVariety = v.death; g_gunWall = v.wall; g_envCams = v.cams;
     GorePreset(v.heads, v.vary, v.gun, v.crit, v.clothes, v.kw, v.layers, v.world, v.bullet, kTablesNames[k]);
     g_tablesSel = k;
     char m[160];
@@ -8670,9 +13169,9 @@ static void PresetApply(int k)
 #ifdef EC_RELEASE
 // v1.42 (user: the whole-game presets wait until the Retail / Uncut tables are done and tested): the public release
 // keeps the v0.52 gore presets (Gore rows only) and has no tables switch
-static void GorePresetOriginal()    { g_goreStumps = 0; g_envKillBlood = 0; GorePreset(2, 0, 0, 25, 0, 0, 1, 0, 0, "Original"); }
-static void GorePresetRecommended() { g_goreStumps = 1; g_envKillBlood = 1; GorePreset(1, 1, 3, 25, 1, 1, 2, 1, 3, "Recommended"); }
-static void GorePresetMaximum()     { g_goreStumps = 2; g_envKillBlood = 1; GorePreset(2, 1, 3, 60, 1, 1, 4, 2, 2, "Maximum gore"); }
+static void GorePresetOriginal()    { g_envCams = 0; g_goreStumps = 0; g_envKillBlood = 0; g_gunWall = 0; GorePreset(2, 0, 0, 25, 0, 0, 1, 0, 0, "Original"); }
+static void GorePresetRecommended() { g_envCams = 1; g_goreStumps = 1; g_envKillBlood = 1; g_gunWall = 1; GorePreset(1, 1, 3, 25, 1, 1, 2, 1, 3, "Recommended"); }
+static void GorePresetMaximum()     { g_envCams = 1; g_goreStumps = 2; g_envKillBlood = 1; g_gunWall = 1; GorePreset(2, 1, 3, 60, 1, 1, 4, 2, 2, "Maximum gore"); }
 #else
 static void GorePresetOriginal()    { PresetApply(0); }
 static void GorePresetRecommended() { PresetApply(1); }
@@ -8729,6 +13228,9 @@ static void EnhValueText(const EnhItem& it, char* out, size_t n)
         if (it.ptr == &g_costumeSkulls) {   // v1.19
             snprintf(out, n, "%s", *(int*)it.ptr ? "Follow costume" : "Keep Apply's"); break;
         }
+        if (it.ptr == &g_costumeHudSkull) {   // v1.139
+            snprintf(out, n, "%s", *(int*)it.ptr ? "Follow costume" : "Retail"); break;
+        }
         if (it.ptr == &g_mixSkull || it.ptr == &g_mixShirt || (it.ptr >= (void*)&g_mixSel[0] && it.ptr < (void*)&g_mixSel[kMixMax])) {   // v1.58
             // v1.59: just the name; " *" = changed from the kit (user: "Kit's (..)" took too much room)
             const LibKit* k = LibKitOf(g_costumeSel); int v = *(int*)it.ptr; std::string kit, now;
@@ -8754,9 +13256,31 @@ static void EnhValueText(const EnhItem& it, char* out, size_t n)
             static const char* w[3] = { "Level's own", "Trench coat", "T-shirt" };
             int x = *(int*)it.ptr; snprintf(out, n, "%s", (x >= 0 && x <= 2) ? w[x] : "?"); break;
         }
+        if (it.ptr == &g_mixCoat) {   // v1.157
+            static const char* w[5] = { "Retail", "Jacket", "Jacket", "Jacket", "2004 Beta (long)" };   // v1.163: 1 / 2 read as 3
+            const LibKit* k = LibKitOf(g_costumeSel); int v = *(int*)it.ptr;
+            if (v > 0 && v <= 5) snprintf(out, n, "%s *", w[v - 1]);
+            else if (k && k->coatLen >= 0) snprintf(out, n, "%s", w[k->coatLen]);
+            else snprintf(out, n, "Default (%s)", w[g_coatLen >= 0 && g_coatLen <= 4 ? g_coatLen : 0]);
+            break;
+        }
+        if (it.ptr == &g_coatLen) {   // v1.155
+            static const char* w[5] = { "Retail", "Jacket", "Jacket", "Jacket", "2004 Beta (long)" };   // v1.163: 1 / 2 read as 3
+            int x = *(int*)it.ptr; snprintf(out, n, "%s", (x >= 0 && x <= 4) ? w[x] : "?"); break;
+        }
+        if (it.ptr == &g_pjOwn) {   // v1.118
+            snprintf(out, n, "%s", *(int*)it.ptr ? "Keep their own" : "Use my outfit"); break;
+        }
         if (it.ptr == &g_pcSkin) {   // v1.10
             static const char* w[5] = { "Game's choice", "None", "GS", "1990 (EB)", "WM" };
             int x = *(int*)it.ptr; snprintf(out, n, "%s", (x >= 0 && x <= 4) ? w[x] : "?"); break;
+        }
+        if (it.ptr == &g_bodiesKept) {   // v1.168
+            static const char* w[4] = { "Game (10)", "20", "30", "All" };
+            int x = *(int*)it.ptr; snprintf(out, n, "%s", (x >= 0 && x <= 3) ? w[x] : "?"); break;
+        }
+        if (it.ptr == &g_frameCap) {   // v1.167
+            int x = *(int*)it.ptr; if (x <= 0 || x > 4) snprintf(out, n, "Off"); else snprintf(out, n, "%d fps", kFrameCapFps[x]); break;
         }
         if (it.ptr == &g_bwFilter || it.ptr == &g_bwSlaughter) {   // v1.13
             static const char* w[3] = { "Off", "On", "Game / other mods" };
@@ -8858,6 +13382,20 @@ static void EnhChange(const EnhItem& it, int dir, int mult = 1)   // dir -1 / +1
             g_costumeCache.clear(); CostumeChanged(false);
             break;
         }
+        if (it.ptr == &g_costumeHudSkull) {   // v1.139: applies at once (the re-upload puts the game's picture back)
+            g_costumeHudSkull = g_costumeHudSkull ? 0 : 1; g_enhDirty = true;
+            g_costumeCache.clear(); CostumeChanged(false);
+            break;
+        }
+        if (it.ptr == &g_coatLen || it.ptr == &g_mixCoat) {   // v1.163: only Retail / Jacket / 2004 Beta (+ "kit's own" for Mix)
+            static const int oc[3] = { 0, 3, 4 }, om[4] = { 0, 1, 4, 5 };
+            const int* o = it.ptr == &g_coatLen ? oc : om; int cnt = it.ptr == &g_coatLen ? 3 : 4;
+            int* v = (int*)it.ptr; int cur = it.ptr == &g_coatLen ? CoatLenFix(*v) : (*v > 0 ? CoatLenFix(*v - 1) + 1 : 0);
+            int pos = 0; for (int i = 0; i < cnt; ++i) if (o[i] == cur) pos = i;
+            int np = pos + dir; if (np < 0) np = 0; if (np > cnt - 1) np = cnt - 1;
+            if (o[np] != *v) { *v = o[np]; g_enhDirty = true; }
+            break;
+        }
         if (it.ptr == &g_goreBullet) {   // v0.46.3: menu order Normal, Normal + splat, Bigger, Heavy (saved values unchanged)
             static const int order[4] = { 0, 3, 1, 2 };
             int pos = 0; for (int i = 0; i < 4; ++i) if (order[i] == g_goreBullet) pos = i;
@@ -8886,7 +13424,7 @@ static void EnhChange(const EnhItem& it, int dir, int mult = 1)   // dir -1 / +1
             if (it.ptr == (void*)SavePosition) snprintf(s, sizeof(s), "Position saved");
             else if (it.ptr == (void*)LoadPosition) snprintf(s, sizeof(s), g_tpHave ? "Moved to the saved position" : "No position saved yet");
             else if (it.ptr == (void*)CostumeReloadAction) snprintf(s, sizeof(s), LibOn() ? "%d kit(s) found" : "%d costume(s) found", (int)g_costumeNames.size());
-            else if (it.ptr == (void*)LibSaveKitAction) snprintf(s, sizeof(s), "%s", g_enhStatus);
+            else if (it.ptr == (void*)LibSaveKitAction || it.ptr == (void*)LibOverwriteKitAction) snprintf(s, sizeof(s), "%s", g_enhStatus);
             else if (it.ptr == (void*)LogPlayerPosition) snprintf(s, sizeof(s), "Position #%d written to the log", g_posLogCount);
             else s[0] = 0;
             if (s[0]) EnhStatus(s);
@@ -8967,6 +13505,17 @@ struct IniText {
         if (comment) { if (nl.size() < 23) nl.append(23 - nl.size(), ' '); else nl += ' '; nl += std::string("; ") + comment; }
         lines.insert(lines.begin() + at, nl);
     }
+    bool Has(const char* sec, const char* key) const {   // v1.168
+        bool in = false;
+        for (const std::string& raw : lines) {
+            std::string t = Trim(raw);
+            if (t.empty() || t[0] == ';' || t[0] == '#') continue;
+            if (t[0] == '[') { size_t e = t.find(']'); in = !_stricmp(Trim(t.substr(1, e == std::string::npos ? std::string::npos : e - 1)).c_str(), sec); continue; }
+            size_t eq = t.find('=');
+            if (in && eq != std::string::npos && !_stricmp(Trim(t.substr(0, eq)).c_str(), key)) return true;
+        }
+        return false;
+    }
     bool Save(const char* path) {
         std::string tmp = std::string(path) + ".tmp";
         FILE* f = fopen(tmp.c_str(), "wb");
@@ -9010,6 +13559,30 @@ static bool EnhSave()
     if (LibOn()) {                                   // v1.58: Mix parts by name
         std::string sk, sh, parts = MixNames(&sk, &sh);
         t.Set("Costume", "MixParts", parts.c_str()); t.Set("Costume", "MixSkull", sk.c_str()); t.Set("Costume", "MixShirt", sh.c_str());
+        char mc[8]; snprintf(mc, sizeof(mc), "%d", g_mixCoat); t.Set("Costume", "MixCoatLength", mc);   // v1.157
+    }
+    {   // v1.168 (user had to type BodiesStay by hand - players copy only the new .asi): every setting of the built-in
+        // ExtendedCut_defaults.ini that this ini lacks is added with its default value + comment, so the file always
+        // lists everything. Button sections (Buttons / Interrogation / Hostage / Menu) are skipped: a missing button there means "not bound".
+        std::string all = kDefaultsIni, sec; int added = 0;
+        size_t p = 0;
+        while (p < all.size()) {
+            size_t e = all.find('\n', p); std::string l = all.substr(p, e == std::string::npos ? std::string::npos : e - p);
+            p = e == std::string::npos ? all.size() : e + 1;
+            std::string tl = IniText::Trim(l);
+            if (tl.empty() || tl[0] == ';' || tl[0] == '#') continue;
+            if (tl[0] == '[') { size_t q = tl.find(']'); sec = IniText::Trim(tl.substr(1, q == std::string::npos ? std::string::npos : q - 1)); continue; }
+            if (sec.empty() || !_stricmp(sec.c_str(), "Buttons") || !_stricmp(sec.c_str(), "Interrogation") || !_stricmp(sec.c_str(), "Hostage") || !_stricmp(sec.c_str(), "Menu")) continue;
+            size_t eq = tl.find('='); if (eq == std::string::npos) continue;
+            std::string key = IniText::Trim(tl.substr(0, eq)), rest = tl.substr(eq + 1), val, com;
+            size_t c = rest.find_first_of(";#");
+            val = IniText::Trim(c == std::string::npos ? rest : rest.substr(0, c));
+            if (c != std::string::npos) { com = IniText::Trim(rest.substr(c + 1)); }
+            if (key.empty() || t.Has(sec.c_str(), key.c_str())) continue;
+            t.Set(sec.c_str(), key.c_str(), val.c_str(), com.empty() ? nullptr : com.c_str());
+            ++added;
+        }
+        if (added) Log("enhancements: %d setting(s) this ini did not list were added with their defaults", added);
     }
     bool ok = t.Save(ini);
     Log("enhancements: settings %s ExtendedCut.ini", ok ? "saved to" : "could NOT be saved to");
@@ -9110,6 +13683,14 @@ static bool EnhItemFromIni(const EnhItem& it, const char* path)
 // v1.00: X resets only the highlighted setting (user Nov 20: the old X reset EVERY setting on every page at once)
 static void EnhResetOne(const EnhItem& it)
 {
+    // v1.61 (user, Deck): X on a Mix parts row said "This setting has no default" - its default is the KIT's own part
+    if (it.ptr == &g_mixCoat) { g_mixCoat = 0; g_enhDirty = true; EnhStatus("Coat length back to the kit's"); return; }   // v1.157
+    if (it.ptr == &g_mixSkull || it.ptr == &g_mixShirt || (it.ptr >= (void*)&g_mixSel[0] && it.ptr < (void*)&g_mixSel[kMixMax])) {
+        if (*(int*)it.ptr != 0) { *(int*)it.ptr = 0; CostumeChanged(false); g_enhDirty = true; }
+        const char* l = it.label ? it.label : "Part"; while (*l == ' ') ++l;
+        char m[128]; snprintf(m, sizeof(m), "%s back to the kit's", l); EnhStatus(m);
+        return;
+    }
     char def[MAX_PATH]; DefaultsPath(def);
     if (GetFileAttributesA(def) == INVALID_FILE_ATTRIBUTES) { EnhStatus("No ExtendedCut_defaults.ini found"); return; }
     if (!EnhItemFromIni(it, def)) { EnhStatus("This setting has no default"); return; }
@@ -9152,6 +13733,21 @@ static LRESULT CALLBACK EcWndProc(HWND h, UINT m, WPARAM w, LPARAM l)
         && w != VK_PAUSE && !(g_cfg.map[P_START].kind == T_KEY && (int)w == g_cfg.map[P_START].value)   // v1.22: Pause and
         && !(g_cfg.map[P_BACK].kind == T_KEY && (int)w == g_cfg.map[P_BACK].value))                     // the Start / Back keys pause
         return 0;                                        // v1.21: photo mode keys do not move / shoot the Punisher
+    if (g_enhOpen && g_nameEdit && (m == WM_KEYDOWN || m == WM_CHAR)) {     // v1.62: typing a kit name
+        // the key itself is turned into a character here (the game's message loop may never make WM_CHAR)
+        if (m == WM_KEYDOWN) {
+            int k = w == VK_UP ? KB_UP : w == VK_DOWN ? KB_DOWN : w == VK_LEFT ? KB_LEFT : w == VK_RIGHT ? KB_RIGHT : -1;
+            if (k >= 0) InterlockedIncrement(&g_kbPress[k]);
+            else if (w == VK_BACK || w == VK_DELETE) NameQueue(8);
+            else if (w == VK_RETURN) NameQueue(13);
+            else if (w == VK_ESCAPE) NameQueue(27);
+            else {
+                BYTE ks[256] = {}; WORD ch = 0;
+                if (GetKeyboardState(ks) && ToAscii((UINT)w, (UINT)((l >> 16) & 0xFF), ks, &ch, 0) == 1) NameQueue((char)ch);
+            }
+        }
+        return 0;
+    }
     if (g_enhOpen && (m == WM_KEYDOWN || m == WM_CHAR)) {
         if (m == WM_KEYDOWN) {                           // v1.48: keyboard menu (held arrows repeat, the rest do not)
             bool rep = (l & (1 << 30)) != 0; int k = -1;
@@ -9241,6 +13837,7 @@ static bool  g_kbAutoPaused = false;    // the open menu paused the game itself 
 static void TapPauseKey() { GameKeyEvent(0x45, 1); g_pauseTap = 1; }
 static void EnhClose(const char* why)
 {
+    g_nameEdit = false;                             // v1.62: an open name box is cancelled
     if (g_enhDirty) { if (EnhSave()) g_enhDirty = false; }
     EnhStateSave();                                 // v0.56: tab, row, open sections
     g_enhOpen = false;
@@ -9312,6 +13909,7 @@ static void EnhUpdate()
         }
     }
     if (!PausedInLevel() && !g_enhFromOptions) { EnhClose("game unpaused"); return; }
+    if (g_nameEdit) { NameEditUpdate(edge, g_dirPulse); return; }       // v1.62: the name box takes all input
     static int vis[kEnhCount];
     int n = EnhVisible(g_enhPage, vis);
     {   // v1.151: mouse
@@ -9738,7 +14336,7 @@ static void EnhDrawPaper(int W, int H, int fh)
         if (it.kind == EK_ACTION) {
             if (g_enhPage == 7 && it.label == g_achRowLabel[0]) {}       // v0.70: total row - nothing to "do"
             else if (sel && AchRowLevel(it.label) != -2) { snprintf(line, sizeof(line), "%s  Open", EnhBtn(P_SOUTH)); EnhText(xv, y, line, kInk); }
-            else if (sel) { snprintf(line, sizeof(line), "%s  Do it", EnhBtn(P_SOUTH)); EnhText(xv, y, line, kInk); }
+            else if (sel) { snprintf(line, sizeof(line), "%s  Confirm", EnhBtn(P_SOUTH)); EnhText(xv, y, line, kInk); }
         } else {
             char v[48]; EnhValueText(it, v, sizeof(v));
             int ay = y + (fh - 16) / 2;
@@ -9899,6 +14497,61 @@ static const char* EnhHelpOf(int idx, char* hb, size_t n)
     }
     return help;
 }
+// v1.62: the kit name box (over every menu layout): name + on-screen keyboard + hints
+static void NameEditDraw()
+{
+    RECT rc = {}; HWND w = GetActiveWindow(); if (!w) w = GetForegroundWindow();
+    if (!w || !GetClientRect(w, &rc) || rc.right < 320 || rc.bottom < 240) return;
+    int W = rc.right, H = rc.bottom;
+    int fh = ((int (__cdecl*)(int))0x5185B0)(g_drawFont); if (fh <= 4 || fh > 200) fh = 20;
+    volatile DWORD* color = (volatile DWORD*)0x91327C; DWORD saved = *color;
+    char name[64]; snprintf(name, sizeof(name), "%s%s", g_nameBuf, g_nameFresh ? "" : "_");
+    const bool kb = g_kbUsed || !g_pad;
+    char hint[160];
+    if (kb) snprintf(hint, sizeof(hint), "Type a name.   Enter done   Esc cancel");
+    else snprintf(hint, sizeof(hint), "%s type   %s delete   %s space   %s done", EnhBtn(P_SOUTH), EnhBtn(P_EAST), EnhBtn(P_WEST), EnhBtn(P_START));
+    if (B5Ready()) {
+        g_b5k = W / 1280.0f; g_b5ky = H / 800.0f;
+        const float k = 17.0f / fh; const int f = g_drawFont;
+        const int bx = 330, by = 220, bw = 620, bh = 360, kw = 54, gap = 6, kx = bx + (bw - (10 * kw + 9 * gap)) / 2;
+        B5Fill(0, 0, 1280, 800, 0, 0, 0, 120);
+        B5Fill(bx, by, bw, bh, 12, 12, 12, 250);
+        B5Fill(bx, by, bw, 3, 0xB2, 0x18, 0x18, 255);
+        B5Text(bx + 24, by + 18, g_nameGroup.empty() ? "KIT NAME" : ("KIT NAME   (" + g_nameGroup + ")").c_str(), 0x1818B2, k, f);
+        B5Fill(bx + 24, by + 50, bw - 48, 34, 40, 40, 40, 255);
+        B5Text(bx + 34, by + 56, name, g_nameFresh ? 0x969696 : 0xFFFFFF, k * 1.15f, f);
+        if (g_nameFresh) B5Text(bx + 34, by + 88, "(the first key you type replaces it)", 0x808080, k * 0.8f, f);
+        for (int r = 0; r < 4; ++r) for (int c = 0; c < 10; ++c) {
+            int x = kx + c * (kw + gap), y = by + 116 + r * 42; bool sel = !kb && g_oskSel == r * 10 + c;
+            B5Fill(x, y, kw, 36, sel ? 0xB2 : 45, sel ? 0x18 : 45, sel ? 0x18 : 45, 255);
+            char ch[2] = { kOskRows[r][c], 0 };
+            if (ch[0] >= 'A' && ch[0] <= 'Z') { size_t n = g_nameFresh ? 0 : strlen(g_nameBuf); bool cap = n == 0 || g_nameBuf[n - 1] == ' '; if (g_nameShift) cap = !cap; if (!cap) ch[0] = (char)(ch[0] - 'A' + 'a'); }
+            B5Text(x + (kw - B5TextW(ch, f, k)) / 2, y + 7, ch, 0xEBEBEB, k, f);
+        }
+        for (int i = 0; i < 5; ++i) {
+            int x = kx + i * 2 * (kw + gap), y = by + 116 + 4 * 42, ww = 2 * kw + gap; bool sel = !kb && g_oskSel == 40 + i * 2;
+            bool on = i == 0 && g_nameShift;
+            B5Fill(x, y, ww, 36, sel ? 0xB2 : on ? 90 : 45, sel ? 0x18 : on ? 90 : 45, sel ? 0x18 : on ? 90 : 45, 255);
+            B5Text(x + (ww - B5TextW(kOskWide[i], f, k)) / 2, y + 7, kOskWide[i], 0xEBEBEB, k, f);
+        }
+        B5Text(bx + 24, by + bh - 30, hint, 0xC8C8C8, k * 0.9f, f);
+        PaperColor(255, 255, 255, 255);
+    } else {                                   // old layout: text only
+        int lh = fh + fh / 4, x = (int)(W * 0.06f), y = (int)(H * 0.55f);
+        char line[200]; snprintf(line, sizeof(line), "KIT NAME:  %s", name); EnhText(x, y, line, 0xFFFFFF); y += lh * 2;
+        if (!kb) {
+            for (int r = 0; r < 5; ++r) {
+                line[0] = 0;
+                if (r < 4) for (int c = 0; c < 10; ++c) { char b[8]; snprintf(b, sizeof(b), g_oskSel == r * 10 + c ? "[%c]" : " %c ", kOskRows[r][c]); strcat(line, b); }
+                else for (int i = 0; i < 5; ++i) { char b[24]; snprintf(b, sizeof(b), g_oskSel == 40 + i * 2 ? "[%s] " : " %s  ", kOskWide[i]); strcat(line, b); }
+                EnhText(x, y, line, 0xB0B0B0); y += lh;
+            }
+            y += lh / 2;
+        }
+        EnhText(x, y, hint, 0xB0B0B0);
+    }
+    *color = saved;
+}
 // v1.151: mouse cursor of the Extended menu - an arrow made of thin bars (black outline, white inside)
 static void B5Cursor()
 {
@@ -10003,7 +14656,7 @@ static void EnhDrawB5(int W, int H, int fh)
         if (it.kind == EK_ACTION) {
             McAddRow(k, 296, y - 6, 930, y + 26);   // v1.151
             if (sel && !(g_enhPage == 7 && it.label == g_achRowLabel[0])) {
-                snprintf(line, sizeof(line), "%s  %s", EnhBtn(P_SOUTH), AchRowLevel(it.label) != -2 ? "OPEN" : "DO IT");
+                snprintf(line, sizeof(line), "%s  %s", EnhBtn(P_SOUTH), AchRowLevel(it.label) != -2 ? "OPEN" : "CONFIRM");   // v1.164 (user): was "DO IT"
                 B5Text(xr - B5TextW(line, fUI, kUI), y, line, cRed, kUI, fUI);
             }
         } else {
@@ -10039,7 +14692,16 @@ static void EnhDrawB5(int W, int H, int fh)
 }
 extern bool g_frameEndHooked;
 extern volatile bool g_inFrameEnd;   // v1.03: the B5 menu is drawn last, right before EndScene
+static bool g_menuDrawnNow = false;        // v1.62: the open menu was drawn in this call (the name box goes on top)
+static void NameEditDraw();
+static void EnhDrawMenu();
 static void EnhDraw()
+{
+    g_menuDrawnNow = false;
+    EnhDrawMenu();
+    if (g_menuDrawnNow && g_nameEdit) NameEditDraw();
+}
+static void EnhDrawMenu()
 {
     CostumeKeyTick();   // v1.12
     {   // v1.03: the new layout is drawn at the end of the frame (over the game's own Options panel / in-game menu,
@@ -10082,6 +14744,7 @@ static void EnhDraw()
         return;
     }
     if (g_showLayout) { EnhLayout(W, H, fh); PaperColor(255, 255, 255, 255); *color = saved; return; }   // v0.33
+    g_menuDrawnNow = true;
     // v1.02: opened from the Options list INSIDE a level = the B5 layout too (the paper look needs the main menu's
     // notebook, which a level does not load - GitHub #1)
     if (PaperLate()) { EnhDrawPaper(W, H, fh); PaperColor(255, 255, 255, 255); *color = saved; return; }   // v1.38: paper in a level (pause + Y or Options)
@@ -10308,6 +14971,7 @@ static void InstallHudScale()
     PatchCallsTo(0x401000, 0x5EB000, 0x510BE0, (void*)HudQuad, "quad draw (HUD size)");
     PatchCallsTo(0x401000, 0x5EB000, 0x510870, (void*)HudViewport, "clip area (HUD size)");   // v0.82
     PatchCall(0x465679, (void*)Hook_HudMeterCall, 0x464150);   // v1.56: interrogation meter = one block
+    PatchCall(0x4D9F3D, (void*)Hook_IntBreak, 0x4D04D0);       // v1.69: beta interrogation break rule
     PatchCall(0x46568D, (void*)Hook_HudWheelCall, 0x464990);   // v1.56: choice wheel = one block
     Log("hud size: %s (k %.2f at start), screen %dx%d", kHudScaleNames[g_hudScaleIdx], HudScaleNow(), *(volatile int*)0x913250, *(volatile int*)0x913254);
 }
@@ -10660,7 +15324,7 @@ BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID)
         if (char* s = strrchr(g_dir, '\\')) *s = 0;
         char logPath[MAX_PATH]; snprintf(logPath, sizeof(logPath), "%s\\ExtendedCut.log", g_dir);
         g_log = fopen(logPath, "w");
-        Log("The Punisher: Extended Cut v1.60.2%s loading (%s)", kBuildKind, g_dir);
+        Log("The Punisher: Extended Cut v1.171%s loading (%s)", kBuildKind, g_dir);
         {   // v0.50.4: hang reporter (needs a real handle of this = the game's main thread)
             HANDLE h = nullptr;
             if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h,
@@ -10787,8 +15451,10 @@ BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID)
         InstallPopupAndFooter(); // v0.12: A/B in pop-up boxes, A/B icons in menu footers
         InstallComboHud();       // v0.34: optional 2004 TOTAL / COMBO / BODY COUNT score display
         InstallShapeGuard();     // v0.38.2: zoo crash 0x5792F3 guard
+        InstallInterrogationNullGuard();   // v1.161: Grand Nixon crash 0x4D8E97
         InstallWeaponMods();     // v0.35: switch weapon add-ons on / off, M16 launcher HUD icon
         InstallWindowedAndWhispers(ini);   // v0.51: [Display] Windowed, [Beta] FlashbackWhispers
+        GunWallInstall(ini);               // v1.118: [Gore] GunfireWallBlood
         InstallAlwaysFlashbacks(ini);      // v0.58: [Beta] AlwaysFlashbacks
         InstallOutfit();                   // v1.10: [Costume] Outfit / PcSkin
         InstallCostumeLoader(ini);         // v1.12: [Costume] Costume (Costumes\<name>\*.dds)

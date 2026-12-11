@@ -144,3 +144,62 @@ def build_blowtorch(chop1_vpp, skull_src_vpps):
     names = [f['raw'].split(bytes(1))[0].decode('latin-1').lower() for f in a['files']]
     assert names.index('skull_fish.rxm') < names.index('chop1.rfl') and names.index('skull_fish.ceg') > names.index('skull_fish.rxm')
     return vpp_pack.build(a)
+
+
+# ---------------------------------------------------------------- 0.3.8: "Times Square's like Disneyland." (Crack House)
+# The Crack House intro cutscene (nycracka) plays each line from a "Delay_Conversation NNN" event linked to an
+# "Event - Conversation NNN" object. On the US Xbox, Delay_Conversation 004 (uid 0x0140007E, 17.30 s) links to
+# Event - Conversation 004 (uid 0x02C00004, Punisher, text-table line 3). The late revision (PC, Xbox EU, PS2) cut the
+# link and blanked line 3 of nycracka_text.tbl, but the recording PUN_CIN_NYCK1_VO_04.wav is still in the PC voice.vpp.
+# Here: the link back + the US Xbox subtitle lines (English, French; Spanish / Italian stay empty as on Xbox).
+TS_DELAY, TS_EVENT = 0x0140007E, 0x02C00004
+TS_BLANK = ['3\t""', 'Text: ""', 'Fr: ""']
+TS_LINES = ['3\t"PUN_CIN_NYCK1_VO_04.wav"', 'Text: "Times Square\'s like Disneyland."',
+            'Fr: "Times Square ressemble \xe0 Disneyland."']
+
+
+def _ts_text_state(t):
+    nl = '\r\n' if '\r\n' in t else '\n'
+    if nl.join(TS_LINES) in t:
+        return 'installed', nl
+    if t.count(nl.join(TS_BLANK) + nl) == 1:
+        return 'ready', nl
+    return 'other', nl
+
+
+def timessquare_state(vpp_path):
+    """'installed' / 'ready' / text of a problem"""
+    try:
+        a = vpp_pack.read(vpp_path)
+        L = EditableLevel(_get(a, 'nycracka.rfl'))
+        t = _get(a, 'nycracka_text.tbl').decode('latin-1')
+        d, e = L.record(TS_DELAY), L.record(TS_EVENT)
+    except Exception as ex:
+        return 'nycracka.vpp could not be read (%s)' % ex
+    if not d.name.startswith('Delay_Conversation') or not e.name.startswith('Event - Conversation'):
+        return 'the cutscene events are not the retail ones (changed by another mod?)'
+    ts, _ = _ts_text_state(t)
+    if d.links == [TS_EVENT] and ts == 'installed':
+        return 'installed'
+    if d.links == [] and ts == 'ready':
+        return 'ready'
+    return 'the cutscene line is half changed or not the retail one (changed by another mod?)'
+
+
+def build_timessquare(vpp_path):
+    """returns the new nycracka.vpp bytes. Raises ValueError with a readable reason."""
+    if timessquare_state(vpp_path) != 'ready':
+        raise ValueError(timessquare_state(vpp_path))
+    a = vpp_pack.read(vpp_path)
+    L = EditableLevel(_get(a, 'nycracka.rfl'))
+    d = L.record(TS_DELAY)
+    d.set_links([TS_EVENT])
+    L.replace(d)
+    data = L.build()
+    assert EditableLevel(data).record(TS_DELAY).links == [TS_EVENT]
+    t = _get(a, 'nycracka_text.tbl').decode('latin-1')
+    _, nl = _ts_text_state(t)
+    t = t.replace(nl.join(TS_BLANK) + nl, nl.join(TS_LINES) + nl, 1)
+    vpp_pack.put(a, 'nycracka.rfl', data)
+    vpp_pack.put(a, 'nycracka_text.tbl', t.encode('latin-1'))
+    return vpp_pack.build(a)

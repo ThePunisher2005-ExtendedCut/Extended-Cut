@@ -1,5 +1,41 @@
 CHANGELOG
 =========
+0.4.0 (Dec 2026) - plugin v1.171 - needs a fresh Install (new installer part "gorefx", new tables)
+- NEW: type kit names in the game. Costume tab -> Save as new kit / Rename kit / Save over this kit: an on-screen
+  keyboard for the pad, or just type on the keyboard.
+- NEW: your own interrogation cameras. During an interrogation start photo mode, place the camera, press X
+  (keyboard: Enter) - that interrogation now always uses your angle (scripts\Extended Cut\ExtendedCut_cameras.ini).
+  Hold Back (Delete) 1 s to remove it. The prison noose has a new built-in angle. Restored content ->
+  "Custom interrogation cameras" Off = the game's own cameras.
+- NEW (Gore tab): head pops throw blood drops that splat where they land; flying gib pieces bleed, lie on the
+  ground and stay for the whole level; extra head gib chunks and a bigger head piece (like the 2004 Flashback video);
+  the neck stump keeps bleeding after a head pop; a dark blood pool spreads under the head after a gun-to-head
+  interrogation kill (installer part "gorefx", made from your own game files); a shot that hits an enemy sprays
+  blood on the wall, floor or object behind him ("Gunfire blood on walls"). Every one has its own row.
+- NEW (Prison): the noose interrogation - its own camera angle, blood from the neck, a calmer struggle.
+- NEW (Costume tab): Coat length - Retail / Jacket / 2004 Beta (the longer coat from the 2004 footage), per kit in
+  Mix parts or for all kits. Health bar skull - follows your costume or stays the game's own.
+- NEW (Restored content): the 2004 crosshair (the cut pistol Slaughter Mode reticle, still in the game files);
+  2004 interrogations (no stress meter, like the early footage).
+- NEW (HUD & Display): Frame cap 60 / 50 / 40 / 30 / Off (less heat, fan noise and battery; steadier frames) and
+  Bodies kept (how many dead bodies stay on screen). ExtendedCut.ini now lists every setting.
+- NEW: LB / RB turn the pages of the Extras galleries.
+- Restored audio: 21 enemy voice lines that never played because of typos in the game's voice table ("spotted
+  you" callouts, Stark guard death screams, a drug dealer choke sound); 2 Zoo Slaughter mode music stingers the
+  US Xbox plays; the cut Crack House line "Times Square's like Disneyland." (new part "timessquare", built from your
+  own nycracka.vpp).
+- FIX: Apartment and Pier 74 Revisited now play their own Slaughter mode music.
+- FIX: a crash guard for Grand Nixon; photo mode ends cleanly on a checkpoint restart; the game clock keeps running
+  during photo mode frame steps.
+- FIX: the worn skull showed a white square on the prison / jungle outfits.
+- FIX (tables): Extras -> Trailers listed "Full Spectrum Warrior", a video only the Xbox disc has (it played
+  nothing) - removed. The prison noose start no longer cuts to a camera that hides the hanging man.
+- Installer: shows "Step 3 of 13 ..." while it works and ends with INSTALL COMPLETE; says when the Gore Patch was
+  installed again over Extended Cut (its tables.vpp replaces ours - the tiki torch and meat hook kills are off until
+  Install runs again). The running-game / write check now covers zoo1.vpp too.
+- README: environment kills start from a human shield; where the tiki torch / meat hook kills are; your own
+  interrogation cameras; frame cap.
+- Costume Launcher 2.0 (separate download) goes with this release.
 0.3.7 (hotfix, Dec 2026) - plugin v1.60.2
 - NEW: F2 during play opens the Extended menu (many keyboards have no Pause key, and Esc is the game's own menu).
   The game pauses for it; closing the menu un-pauses the game. Pause, then F2 still works as before.

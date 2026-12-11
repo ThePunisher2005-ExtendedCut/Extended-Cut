@@ -12,7 +12,8 @@ import ec_install
 CHANGED = ['pun.exe', 'dinput8.dll', 'dvd_pc/data/tables.vpp', 'dvd_pc/data/mini.vpp', 'dvd_pc/data/misc.vpp',
            'scripts/ExtendedCut.asi', 'scripts/ExtendedCut.ini', 'scripts/Extended Cut/ExtendedCut.asi',
            'scripts/Extended Cut/ExtendedCut.ini', 'dvd_pc/data/shipping/Chop/Chop1.vpp',
-           'dvd_pc/data/shipping/Mansion/Mansion3.vpp', 'dvd_pc/data/shipping/Meat/Meat1.vpp', 'dvd_pc/data/shipping/zoo/zoo3.vpp']
+           'dvd_pc/data/shipping/Mansion/Mansion3.vpp', 'dvd_pc/data/shipping/Meat/Meat1.vpp', 'dvd_pc/data/shipping/zoo/zoo3.vpp',
+           'dvd_pc/data/shipping/zoo/zoo1.vpp']   # 0.3.7: zoo1 too (tiki kill blood)
 
 
 def game_running():
