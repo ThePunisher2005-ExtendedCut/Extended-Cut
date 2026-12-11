@@ -12,7 +12,7 @@ CHANGELOG
   the neck stump keeps bleeding after a head pop; a dark blood pool spreads under the head after a gun-to-head
   interrogation kill (installer part "gorefx", made from your own game files); a shot that hits an enemy sprays
   blood on the wall, floor or object behind him ("Gunfire blood on walls"). Every one has its own row.
-- NEW (Prison): the noose interrogation - its own camera angle, blood from the neck, a calmer struggle.
+- NEW (Prison): the noose interrogation - its own camera angle and a calmer struggle.
 - NEW (Costume tab): Coat length - Retail / Jacket / 2004 Beta (the longer coat from the 2004 footage), per kit in
   Mix parts or for all kits. Health bar skull - follows your costume or stays the game's own.
 - NEW (Restored content): the 2004 crosshair (the cut pistol Slaughter Mode reticle, still in the game files);
