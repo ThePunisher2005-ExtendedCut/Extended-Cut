@@ -1,0 +1,15 @@
+HOW "Costume Launcher.exe" IS BUILT
+==================================
+Costume Launcher.exe is NOT a compiled version of the launcher. It is a PyInstaller "one file" bundle of Python 3 +
+tkinter + Pillow + numpy around costume_launcher_exe.py (this folder). At start it runs launcher.py from its own
+folder, so the launcher code in ..\ stays plain, readable Python. The .exe is not code-signed.
+
+Build it yourself (Windows, Python 3.12 or newer, 64-bit):
+
+  py -m venv build_venv
+  build_venv\Scripts\python -m pip install pyinstaller pillow numpy
+  build_venv\Scripts\python -m PyInstaller --onefile --windowed --clean --noconfirm --name "Costume Launcher" ^
+      --exclude-module matplotlib --exclude-module scipy --exclude-module pytest costume_launcher_exe.py
+
+The result is dist\Costume Launcher.exe. Put it in the launcher folder next to launcher.py.
+Release 2.0 was built with PyInstaller 6.22.3, numpy 2.5.5 and Pillow 13.0.0.
